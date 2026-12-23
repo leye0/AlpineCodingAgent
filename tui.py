@@ -26,6 +26,7 @@ Navigation : up/down ou j/k, Tab ou fleches gauche/droite pour basculer
 liste <-> boutons de la ligne, Entree = activer, a = Add (si affiche),
 x/Echap/q = Exit. Chiffres = saut direct a la ligne.
 """
+import os
 import select
 import sys
 import time
@@ -318,6 +319,28 @@ class SelectionModal:
             sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
         except Exception:
             pass
+        # Origine ecran du panneau : ligne absolue ou le Live va commencer.
+        # Les clics souris sont en coords ecran absolues (y=33 vu au probe) :
+        # _handle_mouse soustrait cette origine pour retrouver la ligne du Panel.
+        try:
+            sys.stdout.write("\x1b[6n"); sys.stdout.flush()
+            import select as _sel
+            _r, _, _ = _sel.select([fd], [], [], 0.15)
+            if _r:
+                _resp = b""
+                while b"R" not in _resp:
+                    _chunk = os.read(fd, 32)
+                    if not _chunk:
+                        break
+                    _resp += _chunk
+                import re as _re2
+                _mm = _re2.search(rb"\x1b\[(\d+);(\d+)R", _resp)
+                if _mm:
+                    self._origin_y = int(_mm.group(1))
+        except Exception:
+            self._origin_y = 1
+        if not getattr(self, "_origin_y", None):
+            self._origin_y = 1
         try:
             with Live(console=console, refresh_per_second=12, transient=False,
                       get_renderable=lambda: self.render()) as live:
@@ -389,8 +412,24 @@ class SelectionModal:
                 self.focus = "header-exit"
                 return self._activate(vis)
             return False
+        # Origine ecran du panneau : les coords souris sont ABSOLUES (y=33 chez
+        # toi) alors que le panneau commence apres le prompt/historique.
+        # run() memorise la ligne d'origine du Live ; a defaut, 1 = panneau en haut.
+        origin = getattr(self, "_origin_y", 1) or 1
+        y_rel = y - origin + 1  # ligne dans le panneau (1 = bordure haute)
+        if y_rel == 2:  # ligne d'entete : boutons a gauche
+            if self.show_add and x <= 10:
+                self.focus = "header-add"
+                self._activate_header()
+            elif self.show_exit and not self.show_add and x <= 10:
+                self.focus = "header-exit"
+                return self._activate(vis)
+            elif self.show_exit and x > 10:
+                self.focus = "header-exit"
+                return self._activate(vis)
+            return False
         item_row0 = 4  # 1=bordure, 2=entete, 3=vide, 4=1er item
-        pos = y - item_row0
+        pos = y_rel - item_row0
         if 0 <= pos < len(vis):
             self.idx = vis[pos][0]
             self.focus = "list"

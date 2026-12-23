@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Lance sur TON iPhone/iSH : active le mouse reporting SGR puis affiche
-en hex ce que le terminal envoie quand tu TAPOTES l'ecran / tapes ESC.
+"""PROBE TOUCH #2 — lance sur TON iPhone/iSH.
+
+Il active le mouse reporting SGR comme la modale, et pour chaque tap :
+  - horodatage + octets hex (comme avant)
+  - coords decodees (x, y, bouton, press/release)
+  - largeur/hauteur reelles de la Console Rich
+  - le dessin du Panel (8 lignes) pour comparer avec la ligne tapee
+
 Usage : python3 probe_touch.py   (Ctrl+C ou touche q pour quitter)
-Tapote 3-4 fois sur les lignes, puis colle-moi la sortie ici.
-Si rien ne sort au touch : iSH ne transmet pas les tapes au programme
-(limite iSH) -> on restera au clavier/flèches.
+Tapote une ligne precise du dessin, puis colle-moi la sortie ici.
 """
 import os, sys, time, select
 def main():
@@ -18,8 +22,22 @@ def main():
     new[6][termios.VMIN] = 1; new[6][termios.VTIME] = 0
     termios.tcsetattr(fd, termios.TCSANOW, new)
     sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
-    print("PROBE TOUCH — tapote l'ecran, ESC, fleches. Ctrl+C ou q pour quitter.")
-    print("chaque frappe/clic -> horodatage + octets hex + repr")
+    try:
+        from rich.console import Console
+        c = Console()
+        print(f"Console Rich: width={c.width} height={c.height} is_terminal={c.is_terminal}")
+    except Exception as e:
+        print("Rich KO:", e)
+    print("--- dessin de reference (lignes du Panel) ---")
+    print(" 1|╭── Sessions ──[+ New] [Exit]──╮")
+    print(" 2|│ [+ New]  [Exit]              │")
+    print(" 3|│                              │")
+    print(" 4|│ > [1] alpha      [OK][Delete]│")
+    print(" 5|│   [2] beta       [OK][Delete]│")
+    print(" 6|│                              │")
+    print(" 7|│ up/down... q/Exit            │")
+    print(" 8|╰──────────────────────────────╯")
+    print("Tapote, par ex., la ligne [2] beta : dis-moi ce que le probe affiche.")
     t0 = time.time()
     try:
         while True:
@@ -31,7 +49,15 @@ def main():
                 break
             if data == b'q':
                 print("quit (touche q)"); break
-            print(f"+{time.time()-t0:6.2f}s len={len(data):2d} hex={data.hex(' ')} repr={data!r}")
+            line = f"+{time.time()-t0:6.2f}s len={len(data):2d} hex={data.hex(' ')} repr={data!r}"
+            # decode SGR si present
+            import re
+            m = re.search(rb'\x1b\[<(\d+);(\d+);(\d+)([Mm])', data)
+            if m:
+                b, x, y, fin = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4).decode()
+                kind = "press" if fin == "M" else "release"
+                line += f"  => SGR bouton={b} x={x} y={y} {kind}"
+            print(line)
     except KeyboardInterrupt:
         print("\ninterrompu.")
     finally:
