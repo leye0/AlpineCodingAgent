@@ -101,6 +101,14 @@ def _read_keys(fd, stop_evt):
             return
         buf += chunk
         while buf:
+            # reponse DSR a notre ESC[6n : ESC [ row ; col R -> origine ecran
+            if buf.startswith(b"\x1b[") and b"R" in buf[:24] and b"[<" not in buf[:4]:
+                import re as _re_dsr
+                _m_dsr = _re_dsr.match(rb"\x1b\[(\d+);(\d+)R", buf)
+                if _m_dsr:
+                    buf = buf[_m_dsr.end():]
+                    yield ("dsr", int(_m_dsr.group(1)), int(_m_dsr.group(2)))
+                    continue
             # clic souris SGR (iSH/touch) : ESC [ < b ; x ; y M (press) / m (release)
             if buf.startswith(b"\x1b[<"):
                 _m = None
@@ -321,10 +329,17 @@ class SelectionModal:
             sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
         except Exception:
             pass
-        # Pas de requete DSR ici : sur iSH elle peut rester sans reponse et
-        # polluer le parseur (octets parasites). L'origine ecran reste a 1 ;
-        # le mapping souris relatif est conserve en bonus (cf. _handle_mouse).
-        self._origin_y = 1
+        # Origine ecran du panneau, MESUREE : on demande la position du curseur
+        # (ESC[6n) une fois ; la reponse ESC[row;colR est consommee par le
+        # parseur de touches lui-meme comme ("dsr", row, col) -- aucun octet
+        # parasite possible. C'est l'origine que _handle_mouse soustrait des
+        # coords absolues (ex. y=41 vu au probe iSH). Sans reponse : origine 1.
+        if not getattr(self, "_origin_y", None):
+            self._origin_y = 1
+            try:
+                sys.stdout.write("\x1b[6n"); sys.stdout.flush()
+            except Exception:
+                pass
         try:
             with Live(console=console, refresh_per_second=12, transient=False,
                       get_renderable=lambda: self.render()) as live:
@@ -429,6 +444,10 @@ class SelectionModal:
     # -- touches --------------------------------------------------------------
     def _handle_key(self, key):
         """Retourne True si la modale doit se fermer."""
+        if isinstance(key, tuple) and len(key) == 3 and key[0] == "dsr":
+            # reponse a ESC[6n : ligne absolue du curseur = origine du panneau
+            self._origin_y = key[1]
+            return False
         if isinstance(key, tuple) and len(key) == 3 and key[0] == "mouse":
             return self._handle_mouse(key[1], key[2])
         vis = self._visible()
