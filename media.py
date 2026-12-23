@@ -28,6 +28,8 @@ from pathlib import Path
 
 import requests
 
+import usage as usage_mod
+
 from cfg import API_KEY, BASE_DIR, HEADERS, URL
 
 MEDIA_DIR = Path(os.getenv("AGENT_MEDIA_DIR", str(BASE_DIR / "media")))
@@ -253,6 +255,8 @@ def generate_image(prompt, model=None):
     if "error" in data:
         return json.dumps({"error": str(data["error"])[:400], "model": mid})
     msg = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+    usage_mod.record(mid, "image", usage=(data.get("usage") or None),
+                     completion_text=(msg.get("content") if isinstance(msg.get("content"), str) else ""))
     images = msg.get("images") or []
     saved = []
     for img in images:
@@ -342,6 +346,8 @@ def speak(text, voice=None, kind="speech"):
                         transcript_parts.append(tr)
     finally:
         r.close()
+    usage_mod.record(mid, kind if kind in ("speech", "music") else "speech",
+                     usage=None, completion_text="".join(transcript_parts))
     if n_b64 == 0:
         try:
             tmp_pcm.unlink()
@@ -403,6 +409,7 @@ def describe_audio(path, question=None, model=None):
     try:
         r.raise_for_status()
         parts = []
+        _listen_usage = None
         for raw in r.iter_lines():
             if not raw:
                 continue
@@ -418,6 +425,8 @@ def describe_audio(path, question=None, model=None):
                 continue
             if "error" in ev:
                 return json.dumps({"error": str(ev["error"])[:400], "model": mid})
+            if ev.get("usage"):
+                _listen_usage = ev["usage"]
             for choice in ev.get("choices") or []:
                 delta = choice.get("delta") or choice.get("message") or {}
                 if delta.get("content"):
@@ -425,6 +434,7 @@ def describe_audio(path, question=None, model=None):
     finally:
         r.close()
     text = "".join(parts).strip()
+    usage_mod.record(mid, "listen", usage=_listen_usage, completion_text=text)
     return json.dumps({
         "ok": bool(text), "model": mid, "path": str(p),
         "analysis": text[:8000] if text else "aucune reponse texte recue",

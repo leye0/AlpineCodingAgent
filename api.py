@@ -42,7 +42,9 @@ def iter_request_body(model, message_sources, tools=None):
     if tools:
         yield b',"tools":' + json.dumps(tools, ensure_ascii=False).encode("utf-8")
         yield b',"tool_choice":"auto"'
-    yield b',"stream":true}'
+    tail = ',"stream":true,"stream_options":{"include_usage":true}}'
+    yield tail.encode("utf-8")
+
 
 
 def _post_stream(model, message_sources, tools=None, timeout=90):
@@ -68,6 +70,7 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
         content_parts = []
         tool_calls = {}  # index -> {"id","type","function":{"name","arguments"}}
         finish_reason = None
+        usage = None
         for raw in r.iter_lines():
             if should_stop is not None and should_stop():
                 break  # annulation demandee (double ESC) : on arrete proprement
@@ -85,6 +88,8 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
                 continue
             if "error" in ev:
                 raise RuntimeError(str(ev["error"]))
+            if ev.get("usage"):
+                usage = ev["usage"]
             for choice in ev.get("choices") or []:
                 finish_reason = choice.get("finish_reason") or finish_reason
                 delta = choice.get("delta") or choice.get("message") or {}
@@ -117,6 +122,7 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
             "content": "".join(content_parts),
             "tool_calls": calls or None,
             "_finish_reason": finish_reason,
+            "usage": usage,
         }
     finally:
         r.close()

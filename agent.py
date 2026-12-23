@@ -36,6 +36,7 @@ from rich.text import Text
 import cfg
 from loop import TurnCancelled, run_turn
 from media import capabilities_report
+import usage as usage_mod
 from sessions import SessionStore, validate_name
 
 console = Console()
@@ -618,6 +619,11 @@ while True:
             state["tools"].append(nom)
             live.update(_live_panel(state), refresh=True)
 
+        _usage_rows = []
+
+        def _on_usage(row):
+            _usage_rows.append(row)
+
         cancelled = False
         try:
             with Live(_live_panel(state), console=console, refresh_per_second=8, transient=False) as live:
@@ -632,6 +638,7 @@ while True:
                             on_reasoning=_on_reasoning,
                             on_tool=_on_tool,
                             should_stop=esc.should_stop,
+                            on_usage=_on_usage,
                         )
                     except TurnCancelled:
                         cancelled = True
@@ -648,6 +655,11 @@ while True:
             console.print("[yellow]Appel annule.[/yellow]")
             persist()
             continue
+        # ligne couts/tokens de ce tour (journalisee par loop/media, cf. usage.py)
+        if _usage_rows:
+            _tot = usage_mod.totals()
+            console.print("[dim]%s[/dim]" % usage_mod.format_usage_line(
+                _usage_rows[-1], _tot, cfg.MODEL))
         # 3) seule la meta est flushsee (une ligne _meta_update ajoutee au .jsonl).
         persist()
     except (KeyboardInterrupt, EOFError):

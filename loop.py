@@ -10,6 +10,8 @@ Aucun `messages=[...]` en memoire, a aucun moment.
 """
 import json
 
+import usage as usage_mod
+
 from api import stream_chat
 from sessions import SessionStore
 from sh_tool import TOOLS as SH_TOOLS, run_sh
@@ -22,7 +24,7 @@ class TurnCancelled(Exception):
     """Tour annule par l'utilisateur (double ESC) : rien n'est appendu apres."""
 
 
-def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None, should_stop=None):
+def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None, should_stop=None, on_usage=None):
     """Execute un tour complet pour la session `session_name` (fichier .jsonl).
 
     store    : SessionStore (defaut : lu paresseusement depuis cfg.SESSIONS_DIR)
@@ -61,7 +63,15 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
         if should_stop is not None and should_stop():
             raise TurnCancelled()
         msg.pop("_finish_reason", None)
+        _usage = msg.pop("usage", None)
         store.append_message(session_name, msg)  # une ligne sur disque, avant tout outil
+        # journalisation couts/tokens de CET appel (avant les outils eventuels)
+        _row = usage_mod.record(model, "chat", usage=_usage, completion_text=msg.get("content") or "")
+        if on_usage:
+            try:
+                on_usage(_row)
+            except Exception:
+                pass
         calls = msg.get("tool_calls") or []
         if not calls:
             return msg.get("content") or ""
