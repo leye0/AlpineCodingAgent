@@ -312,35 +312,19 @@ class SelectionModal:
         termios.tcsetattr(fd, termios.TCSANOW, cbreak)
         import threading
         stop = threading.Event()
-        # mouse reporting (1000 + 1006 SGR) : certains terminaux iSH envoient
-        # les tapes tactiles comme des clics. Sans reponse du terminal :
-        # aucun effet (le clavier reste la voie fiable). Coupe a la sortie.
+        # Mouse reporting (1000 + 1006 SGR) : BONUS. iSH envoie bien des clics
+        # SGR au probe (release, coords ecran absolues), mais dans la modale
+        # les tapes restent sans effet observe (origine ecran non capturee
+        # proprement). Le clavier (fleches + Entree) est la voie fiable et
+        # prouvee sur iOS ; on garde le parsing au cas ou. Coupe a la sortie.
         try:
             sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
         except Exception:
             pass
-        # Origine ecran du panneau : ligne absolue ou le Live va commencer.
-        # Les clics souris sont en coords ecran absolues (y=33 vu au probe) :
-        # _handle_mouse soustrait cette origine pour retrouver la ligne du Panel.
-        try:
-            sys.stdout.write("\x1b[6n"); sys.stdout.flush()
-            import select as _sel
-            _r, _, _ = _sel.select([fd], [], [], 0.15)
-            if _r:
-                _resp = b""
-                while b"R" not in _resp:
-                    _chunk = os.read(fd, 32)
-                    if not _chunk:
-                        break
-                    _resp += _chunk
-                import re as _re2
-                _mm = _re2.search(rb"\x1b\[(\d+);(\d+)R", _resp)
-                if _mm:
-                    self._origin_y = int(_mm.group(1))
-        except Exception:
-            self._origin_y = 1
-        if not getattr(self, "_origin_y", None):
-            self._origin_y = 1
+        # Pas de requete DSR ici : sur iSH elle peut rester sans reponse et
+        # polluer le parseur (octets parasites). L'origine ecran reste a 1 ;
+        # le mapping souris relatif est conserve en bonus (cf. _handle_mouse).
+        self._origin_y = 1
         try:
             with Live(console=console, refresh_per_second=12, transient=False,
                       get_renderable=lambda: self.render()) as live:
