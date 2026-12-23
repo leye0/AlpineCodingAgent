@@ -590,59 +590,64 @@ def cmd_session(args):
 
 
 def cmd_usage():
-    """Tableau detaille des tokens / couts (journal relu ligne par ligne).
+    """Detailed tokens / costs table (journal re-read line by line).
 
-    Affiche : totaux, cached, prompt vs completion, par modele, par type,
-    dernier appel et fenetre de contexte. Le journal n'est jamais charge
-    en entier (usage.iter_rows() en streaming).
+    Shows: totals, cached, prompt vs completion, by model, by kind,
+    last call and context window. The journal is never loaded in full
+    (usage.iter_rows() streaming).
+    Styles are explicit (inherited foreground on the terminal background,
+    visible cyan borders/headers) to avoid black-on-black on iSH.
     """
     d = usage_mod.detail()
-    table = Table(title="Usage OpenRouter (journal)", show_lines=True, header_style="bold cyan")
-    table.add_column("Metrique")
-    table.add_column("Valeur", justify="right")
+    _TKW = dict(show_lines=True, header_style="bold cyan",
+                border_style="cyan", title_style="bold cyan", style="none")
+    table = Table(title="OpenRouter usage (journal)", **_TKW)
+    table.add_column("Metric", style="none")
+    table.add_column("Value", justify="right", style="none")
     if not d["calls"]:
-        table.add_row("Appels", "0")
-        table.add_row("Note", "aucun appel journalise pour le moment")
+        table.add_row("Calls", "0")
+        table.add_row("Note", "no calls journaled yet")
         console.print(table)
         return
-    table.add_row("Appels", f"{d['calls']}")
-    table.add_row("Tokens traites (Total T)", f"{d['tokens']}")
-    table.add_row("  dont prompt", f"{d['prompt']}")
-    table.add_row("  dont completion", f"{d['completion']}")
-    table.add_row("  dont cached (cache)", f"{d['cached']}")
-    table.add_row("Cout total", f"{d['cost']:.4f}$")
+    table.add_row("Calls", f"{d['calls']}")
+    table.add_row("Tokens processed (Total T)", f"{d['tokens']}")
+    table.add_row("  of which prompt", f"{d['prompt']}")
+    table.add_row("  of which completion", f"{d['completion']}")
+    table.add_row("  of which cached", f"{d['cached']}")
+    table.add_row("Total cost", f"{d['cost']:.4f}$")
     if d["estimated"]:
-        table.add_row("Appels estimes", f"{d['estimated']}")
+        table.add_row("Estimated calls", f"{d['estimated']}")
     last = d.get("last") or {}
     if last:
-        table.add_row("Dernier appel", f"T: {int(last.get('total_tokens') or 0)} ({float(last.get('cost') or 0):.4g}$)")
+        table.add_row("Last call", f"T: {int(last.get('total_tokens') or 0)} ({float(last.get('cost') or 0):.4g}$)")
         table.add_row("  prompt / completion / cached",
                       f"{int(last.get('prompt_tokens') or 0)} / {int(last.get('completion_tokens') or 0)} / {int(last.get('cached_tokens') or 0)}")
         win = usage_mod.context_window(last.get("model") or cfg.MODEL)
         used = int(last.get("prompt_tokens") or 0) + int(last.get("completion_tokens") or 0)
         if win:
             table.add_row("Context Window", f"{usage_mod.fmt_k(used)}/{usage_mod.fmt_k(win)}")
-        table.add_row("  modele", str(last.get("model") or ""))
-        table.add_row("  a (UTC)", str(last.get("ts") or ""))
+        table.add_row("  model", str(last.get("model") or ""))
+        table.add_row("  at (UTC)", str(last.get("ts") or ""))
     console.print(table)
 
     def _breakdown(title, bucket):
         if not bucket:
             return
-        t2 = Table(title=title, header_style="bold cyan")
-        t2.add_column("Clef")
-        t2.add_column("Appels", justify="right")
-        t2.add_column("Tokens", justify="right")
-        t2.add_column("Cached", justify="right")
-        t2.add_column("Cout", justify="right")
+        t2 = Table(title=title, header_style="bold cyan",
+                   border_style="cyan", title_style="bold cyan", style="none")
+        t2.add_column("Key", style="none")
+        t2.add_column("Calls", justify="right", style="none")
+        t2.add_column("Tokens", justify="right", style="none")
+        t2.add_column("Cached", justify="right", style="none")
+        t2.add_column("Cost", justify="right", style="none")
         for key in sorted(bucket, key=lambda k: bucket[k]["tokens"], reverse=True):
             b = bucket[key]
             t2.add_row(str(key), str(b["calls"]), f"{b['tokens']}",
                        f"{b['cached']}", f"{b['cost']:.4f}$")
         console.print(t2)
 
-    _breakdown("Par modele", d["by_model"])
-    _breakdown("Par type", d["by_kind"])
+    _breakdown("By model", d["by_model"])
+    _breakdown("By kind", d["by_kind"])
 
 
 # --- Demarrage : reprendre la derniere session, sinon en creer une ---
