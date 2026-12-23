@@ -158,29 +158,39 @@ def current_count():
 class EscCanceller:
     """Double ESC pendant un appel agent = annulation propre du tour.
 
-    - 1er ESC : affiche temporairement "Appuyer encore pour annuler l'appel"
-      dans la boite Live (state["warn"] + horodatage), puis s'efface tout seul.
+    - 1er ESC : state["warn"] passe a True (+ horodatage) ; le panneau Live
+      l'affiche ("Appuyer encore pour annuler l'appel") via get_renderable,
+      puis l'efface apres _WARN_TTL (le thread de refresh du Live s'en charge).
     - 2e ESC dans la fenetre (_WINDOW) : should_stop() devient vrai,
       stream_chat coupe la lecture SSE, run_turn leve TurnCancelled.
     - Exterieur de la fenetre : le compteur repart a zero (1er ESC a nouveau).
 
-    Lecture clavier en mode brut termios, dans un thread daemon, UNIQUEMENT
-    pendant la duree de l'appel (start/stop). Sans tty : thread inactif,
-    Ctrl+C reste le moyen d'annuler (comportement inchange).
+    IMPORTANT : ce thread ne touche JAMAIS a l'ecran (aucun live.update ici).
+    Un update() depuis un thread etranger entre en collision avec le rendu
+    Rich et reimprime la bordure du panneau a chaque ESC. Tout passe par
+    state[] partage + get_renderable du Live.
+
+    Parse des ESC : chaque ESC compte immediatement, sauf s'il est suivi de
+    '[' ou 'O' (fleche). Un ESC seul en fin de lot attend _ESC_GAP l'octet
+    suivant (fleches envoyees en morceaux par iSH) avant d'etre compte ;
+    ESC ESC colles = deux appuis. Le litteral ^[ (iSH) compte aussi.
+
+    Sans tty : thread inactif, Ctrl+C reste le moyen d'annuler.
     """
 
-    _WINDOW = 1.5   # fenetre (s) entre les 2 ESC pour confirmer l'annulation
+    _WINDOW = 1.5    # fenetre (s) entre les 2 ESC pour confirmer l'annulation
     _WARN_TTL = 1.5  # duree d'affichage de l'avertissement (s)
+    _ESC_GAP = 0.25  # attente max (s) de la suite apres un ESC seul (iSH morcelle les sequences)
 
-    def __init__(self, state, live_getter):
+    def __init__(self, state):
         self.state = state
-        self._live_getter = live_getter
         self._esc_at = 0.0
         self.cancelled = False
+        self._pending_esc = None
+        self._seq_pending = False  # un ESC attend son octet suivant (fleche ou non)
         self._stop = None
         self._thread = None
 
-    # -- appele par le(s) callback(s) de flux : vrai si annulation confirmee
     def should_stop(self):
         return self.cancelled
 
@@ -196,12 +206,7 @@ class EscCanceller:
             self._esc_at = now
             self.state["warn"] = True
             self.state["warn_at"] = now
-        live = self._live_getter()
-        if live is not None:
-            try:
-                live.update(_live_panel(self.state), refresh=True)
-            except Exception:
-                pass
+        # AUCUN update() ici : le Live se rafraichit seul via get_renderable.
 
     def _reader(self):
         try:
@@ -214,47 +219,90 @@ class EscCanceller:
             # cbreak (PAS setraw) : lecture instantanee + ECHO coupe, MAIS OPOST
             # conserve -> les \n de Rich restent traduits en \r\n par le terminal.
             # Avec setraw, OPOST tombe : chaque frame du Live decale d'une colonne
-            # et le coin haut du Panel Agent finit hors ecran (╭ perdu).
+            # et le coin haut du Panel Agent finit hors ecran (corn perdue).
+            # indices numeriques (3=lflag, 6=cc) : musl/Alpine n'expose pas LFLAG/CC.
             cbreak = termios.tcgetattr(fd)
-            # indices numeriques (1=iflag,3=lflag,6=cc) : musl/Alpine n'expose pas
-            # les constantes LFLAG/CC/VMIN/VTIME -> AttributeError, thread mort,
-            # ESC jamais lu (le ^[ affiche venait de l'echo du terminal).
             cbreak[3] = cbreak[3] & ~(termios.ECHO | termios.ICANON)
             cbreak[6][termios.VMIN] = 1
             cbreak[6][termios.VTIME] = 0
             termios.tcsetattr(fd, termios.TCSANOW, cbreak)
+            buf = b""
             while not self._stop.is_set():
-                r, _, _ = select.select([fd], [], [], 0.1)
+                _to = 0.08
+                if self._seq_pending:
+                    _to = max(0.005, min(0.08, self._ESC_GAP))
+                r, _, _ = select.select([fd], [], [], _to)
                 if not r:
-                    # expiration de l'avertissement : on rafraichit pour l'effacer
-                    if self.state.get("warn") and not self.warn_active():
-                        self.state["warn"] = False
-                        live = self._live_getter()
-                        if live is not None:
-                            try:
-                                live.update(_live_panel(self.state), refresh=True)
-                            except Exception:
-                                pass
+                    if self._seq_pending:
+                        # delai expire sans suite : c'etait un vrai ESC seul
+                        self._seq_pending = False
+                        self._press()
+                        if self.cancelled:
+                            break
                     continue
                 try:
-                    ch = os.read(fd, 1)
+                    chunk = os.read(fd, 64)
                 except OSError:
                     break
-                if not ch:
+                if not chunk:
                     break
-                if ch == b"\x1b":
-                    # sequence CSI/SS3 (fleches etc.) ? on la consomme sans compter
-                    r2, _, _ = select.select([fd], [], [], 0.02)
-                    if r2:
-                        os.read(fd, 2)
+                buf += chunk
+                # --- parseur par lots ---
+                # ESC en attente (_seq_pending) + lot commencant par '[' ou 'O'
+                #   -> fleche (meme envoyee en morceaux) : avalee, NON comptee.
+                # ESC en attente + lot commencant par ESC -> 1er appui confirme,
+                #   le 2e ESC repart en attente (confirmation au timeout ou lot
+                #   suivant) : ESC ESC colles = double appui.
+                # ESC en attente + autre octet -> ESC isole confirme, lot traite.
+                # Hors attente : ESC+[ / ESC+O dans le lot = fleche avalee ;
+                #   ESC seul en fin de lot -> mise en attente ;
+                #   ^[ litteral (iSH) = appui immediat ; Ctrl+C = annulation.
+                while buf and not self.cancelled:
+                    if self._seq_pending:
+                        self._seq_pending = False
+                        if buf[0] in (0x5b, 0x4f):
+                            # fleche en morceaux : CSI/SS3 avale, ESC ignore
+                            j = 1
+                            while j < len(buf) and not (0x40 <= buf[j] <= 0x7e):
+                                j += 1
+                            buf = buf[j+1:] if j < len(buf) else b""
+                            continue
+                        # ESC isole (ou 1er d'une paire) : confirme
+                        self._press()
+                        if self.cancelled:
+                            break
+                        continue  # le lot est reexamine normalement
+                    b0 = buf[0]
+                    if b0 == 0x1b:
+                        if len(buf) >= 2 and buf[1] in (0x5b, 0x4f):
+                            j = 2
+                            while j < len(buf) and not (0x40 <= buf[j] <= 0x7e):
+                                j += 1
+                            buf = buf[j+1:] if j < len(buf) else b""
+                            continue
+                        if len(buf) >= 2 and buf[1] == 0x1b:
+                            # ESC ESC colles dans le lot : 1er compte tout de suite,
+                            # 2e repart en attente (sera confirme au timeout)
+                            self._press()
+                            buf = buf[1:]
+                            if self.cancelled:
+                                break
+                            self._seq_pending = True
+                            continue
+                        # ESC en fin de lot : attente de la suite (delai _ESC_GAP)
+                        self._seq_pending = True
+                        buf = buf[1:]
                         continue
-                    self._press()
-                    if self.cancelled:
+                    if buf.startswith(b"^["):
+                        self._press()
+                        buf = buf[2:]
+                        continue
+                    if b0 == 0x03:  # Ctrl+C (ISIG coupe en cbreak)
+                        self.cancelled = True
                         break
-                elif ch == b"\x03":  # Ctrl+C en mode brut = SIGINT manuel
-                    self.cancelled = True
+                    buf = buf[1:]  # toute autre touche : ignoree pendant l'appel
+                if self.cancelled:
                     break
-                # toute autre touche : ignoree pendant l'appel
         except Exception:
             pass
         finally:
@@ -287,7 +335,7 @@ def _live_panel(state):
         return Panel(Markdown("".join(state["content"]) or "(empty)"), title="Agent", border_style="blue")
     lines = Text()
     lines.append("Thinking...", style="bold")
-    if state.get("warn"):
+    if state.get("warn") and (time.monotonic() - state.get("warn_at", 0.0) < 1.5):
         lines.append("\n")
         lines.append("Appuyer encore pour annuler l'appel", style="bold yellow")
     if state["reasoning"]:
@@ -614,20 +662,19 @@ while True:
         #    Le thinking n'est pas bloque : il s'affiche dans la boite au fil des deltas,
         #    et la reponse finale reste dans la meme boite (plus de Panel separe a la fin).
         state = {"reasoning": [], "content": [], "tools": [], "done": False, "warn": False, "warn_at": 0.0}
-        _live_ref = [None]
-        esc = EscCanceller(state, lambda: _live_ref[0])
+        esc = EscCanceller(state)
 
+        # Le Live se rafraichit SEUL (thread interne) en relisant state :
+        # aucun update() depuis le thread clavier ni depuis les callbacks,
+        # ce qui supprimait les reimpressions de bordure a chaque ESC.
         def _on_delta(txt):
             state["content"].append(txt)
-            live.update(_live_panel(state), refresh=True)
 
         def _on_reasoning(txt):
             state["reasoning"].append(txt)
-            live.update(_live_panel(state), refresh=True)
 
         def _on_tool(nom):
             state["tools"].append(nom)
-            live.update(_live_panel(state), refresh=True)
 
         _usage_rows = []
 
@@ -636,8 +683,8 @@ while True:
 
         cancelled = False
         try:
-            with Live(_live_panel(state), console=console, refresh_per_second=8, transient=False) as live:
-                _live_ref[0] = live
+            with Live(console=console, refresh_per_second=8, transient=False,
+                      get_renderable=lambda: _live_panel(state)) as live:
                 with esc:
                     try:
                         reply = run_turn(
@@ -653,7 +700,7 @@ while True:
                     except TurnCancelled:
                         cancelled = True
                 state["done"] = True
-                live.update(_live_panel(state), refresh=True)
+                live.refresh()
         except TurnCancelled:
             cancelled = True
         except Exception:
