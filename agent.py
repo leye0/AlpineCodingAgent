@@ -38,6 +38,7 @@ import cfg
 from loop import TurnCancelled, run_turn
 from media import capabilities_report
 from commands import COMMANDS
+from tui import Action, SelectionModal
 import usage as usage_mod
 from sessions import SessionStore, validate_name
 
@@ -583,38 +584,53 @@ def _read_raw_key():
 
 
 def pick_session_interactive(items):
-    """Sélecteur /load sans argument : ↑/↓ (ou j/k) naviguent, Entrée charge, q annule.
+    """Sélecteur /load sans argument, via la modale generique (tui.SelectionModal).
 
-    Lit les touches en mode brut pour que readline n'avale pas ↑/↓.
-    Retourne le nom choisi, ou None si annulé / annulé.
+    ↑/↓ ou j/k naviguent, Tab passe aux boutons [OK][Delete], Entrée charge,
+    q/ESC annule. "[+ Add]" cree une session vide et la charge.
+    Retourne le nom choisi, ou None si annulé.
     """
     if not items:
         return None
-    idx = 0
-    while True:
-        console.print("[bold cyan]Choisir une session — ↑/↓ ou j/k, Entrée=charger, q=annuler :[/bold cyan]")
-        for i, it in enumerate(items):
-            mark = "[green]▶[/green]" if i == idx else " "
-            cur = " [green]◀ courante[/green]" if (session and it["name"] == session["name"]) else ""
-            console.print(f" {mark} [bold]{it['name']}[/bold]{cur} — {it['count']} msg"
-                          + (f" — {it['model']}" if it.get("model") else "")
-                          + (f" — {it['updated_at']}" if it.get("updated_at") else ""))
-        console.print(f"[dim]Session [{idx + 1}/{len(items)}] — appuyez sur ↑/↓ puis Entrée[/dim]")
-        key = _read_raw_key()
-        if key == "enter":
-            return items[idx]["name"]
-        if key in ("quit", "esc", "q", "exit"):
-            console.print("\nAnnulé.")
-            return None
-        if key == "up" or key == "k":
-            idx = (idx - 1) % len(items)
-        elif key == "down" or key == "j":
-            idx = (idx + 1) % len(items)
-        elif isinstance(key, str) and key.isdigit():
-            n = int(key)
-            if 1 <= n <= len(items):
-                return items[n - 1]["name"]
-        # toute autre touche : on réaffiche
+    dic_items = []
+    for it in items:
+        dic_items.append({
+            "label": it["name"],
+            "count": ("%d msg" % it.get("count", 0)),
+            "model": it.get("model") or "",
+            "updated_at": it.get("updated_at") or "",
+            "name": it["name"],
+        })
+
+    def _on_add():
+        meta = make_session(None)
+        return {"label": meta["name"], "count": "0 msg",
+                "model": meta.get("model") or "", "updated_at": meta.get("updated_at") or "",
+                "name": meta["name"]}
+
+    modal = SelectionModal(
+        "Sessions",
+        dic_items,
+        actions=[Action("ok", "OK"), Action("delete", "Delete")],
+        on_add=_on_add,
+        show_exit=True,
+        initial=0,
+    )
+    res = modal.run(console)
+    if res is None:
+        console.print("\nAnnulé.")
+        return None
+    act, item = res
+    name = item.get("name") or item.get("label")
+    if act == "delete":
+        try:
+            store.delete(name)
+            console.print(f"Session supprimée : [bold]{name}[/bold]")
+        except Exception as e:
+            console.print(f"[red]{e}[/red]")
+        return None
+    # tout ajout via [+ Add] est deja la session courante : la retourner telle quelle
+    return name
 
 def cmd_session(args):
     """Gere `/session ...`. args = mots apres `/session`."""
