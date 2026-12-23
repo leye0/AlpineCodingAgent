@@ -29,6 +29,13 @@ SYSTEM_MSG = {
         "- lire un texte a voix haute, generer une voix, un son, une musique ou une boucle "
         "sonore -> outil speak (kind=speech pour la voix, kind=music pour la musique) ; "
         "- ecouter, transcrire ou analyser un fichier audio -> outil describe_audio "
-        "(donner le chemin exact demande par l'utilisateur)."
+        "(donner le chemin exact demande par l'utilisateur). "
+        "Commandes de l'agent accessibles en langage naturel (meme handlers que "
+        "les slash-commandes tapees, ne demande jamais a l'utilisateur de taper "
+        "la commande) : usage (tokens/couts), model (changer/afficher le modele), "
+        "capabilities (routage image/voix/ecoute), session (list/new/load/save/delete/"
+        "current), new, sessions, load, help, clear. Exemples : 'affiche l'usage', "
+        "'change le modele pour openai/gpt-4o-mini', 'liste les sessions', "
+        "'charge la session X', 'nouvelle session' -> appelle l'outil correspondant."
     ),
 }

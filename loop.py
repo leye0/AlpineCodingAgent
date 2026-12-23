@@ -16,15 +16,16 @@ from api import stream_chat
 from sessions import SessionStore
 from sh_tool import TOOLS as SH_TOOLS, run_sh
 from media import MEDIA_TOOLS, describe_audio, generate_image, speak
+from commands import COMMANDS, run_tool as _run_cmd_tool
 
-TOOLS = SH_TOOLS + MEDIA_TOOLS
+TOOLS = SH_TOOLS + MEDIA_TOOLS + COMMANDS.tool_schemas()
 
 
 class TurnCancelled(Exception):
     """Tour annule par l'utilisateur (double ESC) : rien n'est appendu apres."""
 
 
-def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None, should_stop=None, on_usage=None):
+def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None, should_stop=None, on_usage=None, ctx=None):
     """Execute un tour complet pour la session `session_name` (fichier .jsonl).
 
     store    : SessionStore (defaut : lu paresseusement depuis cfg.SESSIONS_DIR)
@@ -95,6 +96,10 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
                 res = speak(str(args.get("text", "")), voice=args.get("voice"), kind=str(args.get("kind") or "speech"))
             elif name == "describe_audio":
                 res = describe_audio(str(args.get("path", "")), question=args.get("question"))
+            elif ctx is not None and COMMANDS.get(name) is not None:
+                # Slash-commande invoquee par le modele en langage naturel :
+                # meme handler que la commande tapee (commands.py).
+                res = _run_cmd_tool(name, ctx, args)
             else:
                 res = '{"error":"unknown tool"}'
             store.append_message(

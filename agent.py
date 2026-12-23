@@ -37,6 +37,7 @@ from rich.text import Text
 import cfg
 from loop import TurnCancelled, run_turn
 from media import capabilities_report
+from commands import COMMANDS
 import usage as usage_mod
 from sessions import SessionStore, validate_name
 
@@ -154,6 +155,135 @@ def current_count():
     if session is None:
         return 0
     return store.count_messages(session["name"])
+
+
+class AgentContext:
+    """Contexte partage handler typed/tool (commands.py).
+
+    Fournit l'acces a l'etat courant SANS charger d'historique :
+    meta de session seule, store en streaming, modele courant.
+    """
+
+    def __init__(self):
+        self.store = store
+        self.usage_mod = usage_mod
+        self.validate_name = validate_name
+        self.capabilities_report = capabilities_report
+
+    @property
+    def model(self):
+        return cfg.MODEL
+
+    @model.setter
+    def model(self, value):
+        cfg.MODEL = value
+
+    def get_session(self):
+        return session
+
+    def set_session(self, meta):
+        global session
+        session = meta
+
+    def set_current(self, name):
+        return store.set_current(name)
+
+    def make_session(self, name):
+        return make_session(name)
+
+    def load_session(self, name):
+        return load_session(name)
+
+    def persist(self):
+        persist()
+
+    def current_count(self):
+        return current_count()
+
+    def help_text(self):
+        return HELP_TEXT
+
+    def show_last(self, n=2):
+        show_last_messages(n)
+
+
+CTX = AgentContext()
+
+
+def run_slash(line):
+    """Commande tapee -> dispatch registre ; affiche le resultat (thumb borne).
+
+    Rend l'ancien comportement (tableaux/panneaux riches) : les handlers
+    riches restent dans cmd_session/cmd_usage ; ici on degrade proprement
+    vers le texte du handler quand il n'y a pas de rendu specifique.
+    Retourne True si la ligne a ete traitee comme commande.
+    """
+    cmd, _ = COMMANDS.dispatch_typed(CTX, line)
+    if cmd is None:
+        return False
+    low = line.strip().lower()
+    parts = line.strip()[1:].split()
+    # rendus riches preserves pour les commandes historiques
+    if cmd.name == "session" and parts and parts[0].lower() == "load" and len(parts) < 3:
+        items = store.list_sessions()
+        if not items:
+            console.print("Aucune session sauvegardee. [bold]/session new[/bold] pour commencer.")
+            return True
+        picked = pick_session_interactive(items)
+        if not picked:
+            return True
+        meta = load_session(picked)
+        console.print(
+            f"Session chargee : [bold]{meta['name']}[/bold] \u2014 "
+            f"{current_count()} message(s) (lus en streaming), modele : {cfg.MODEL}"
+        )
+        show_last_messages(2)
+        return True
+    if cmd.name == "usage":
+        cmd_usage()
+        return True
+    if cmd.name == "capabilities":
+        console.print(capabilities_report())
+        return True
+    args = _typed_args(cmd.name, parts)
+    text = cmd.run(CTX, args)
+    if cmd.name in ("session", "new", "sessions", "load"):
+        # cmd_session historique garde ses messages riches si dispo
+        sub = (args.get("action") or "") if cmd.name == "session" else ""
+        if cmd.name == "session" and sub in ("list", "current", "show", ""):
+            cmd_session(parts[1:])
+            return True
+        if cmd.name == "sessions":
+            cmd_session(["list"])
+            return True
+        if cmd.name == "new":
+            cmd_session(["new", *parts[1:]])
+            return True
+        if cmd.name == "load" and len(parts) >= 2:
+            cmd_session(["load", parts[1]])
+            return True
+    if cmd.name == "clear":
+        make_session(None)
+        console.print(f"Conversation reinitialisee \u2014 nouvelle session : [bold]{session['name']}[/bold]")
+        return True
+    if cmd.name == "help":
+        console.print(HELP_TEXT)
+        return True
+    console.print(text)
+    return True
+
+
+def _typed_args(cmdname, parts):
+    """parts[0] = nom de commande ; le reste = arguments tapes positionnels."""
+    rest = parts[1:]
+    if cmdname == "session":
+        return {"action": rest[0] if rest else "current",
+                "name": rest[1] if len(rest) > 1 else ""}
+    if cmdname in ("new", "load"):
+        return {"name": rest[0] if rest else ""}
+    if cmdname == "model":
+        return {"id": " ".join(rest)}
+    return {}
 
 
 class EscCanceller:
@@ -696,33 +826,17 @@ while True:
         if low in ("help", "/help"):
             console.print(HELP_TEXT)
             continue
+        # Slash-commandes factorisees (commands.py) : tapees ET outils du modele.
+        # exit/help/clear sont dans le registre ; exit doit quitter la boucle.
+        if low in ("exit", "quit"):
+            persist()
+            _history_save()
+            break
         if low == "clear":
-            make_session(None)
+            _ = COMMANDS.get("clear").run(CTX, {})
             console.print(f"Conversation reinitialisee \u2014 nouvelle session : [bold]{session['name']}[/bold]")
             continue
-        parts = q.split()
-        if parts and parts[0].lower() == "/new":
-            cmd_session(["new", *parts[1:]])
-            continue
-        if parts and parts[0].lower() == "/sessions":
-            cmd_session(["list"])
-            continue
-        if parts and parts[0].lower() == "/load":
-            cmd_session(["load", *parts[1:]])
-            continue
-        if parts and parts[0].lower() == "/session":
-            cmd_session(parts[1:])
-            continue
-        if low == "/capabilities":
-            console.print(capabilities_report())
-            continue
-        if low == "/usage":
-            cmd_usage()
-            continue
-        if low.startswith("/model "):
-            cfg.MODEL = q.split(" ", 1)[1].strip()
-            console.print(f"Model: {cfg.MODEL}")
-            persist()
+        if run_slash(q):
             continue
         if session is None:
             make_session(None)
@@ -769,6 +883,7 @@ while True:
                             on_tool=_on_tool,
                             should_stop=esc.should_stop,
                             on_usage=_on_usage,
+                            ctx=CTX,
                         )
                     except TurnCancelled:
                         cancelled = True
