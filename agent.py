@@ -86,6 +86,139 @@ def _history_add(line):
     except Exception:
         pass
 
+def _read_prompt_line(prompt):
+    """Lit la ligne du prompt principal en traitant le collage comme du TEXTE.
+
+    Pourquoi pas input() : readline voit chaque \n colle comme une validation
+    (la 1ere ligne part seule, le reste devient des messages separes).
+    Ici on lit les octets en cbreak (OPOST conserve) avec un tampon d'etat :
+      - bracketed paste (ESC[200~ ... ESC[201~) : tout est du texte, \r/\n
+        colles inseres tels quels, jamais de validation pendant le collage,
+        MEME si les marqueurs arrivent octet par octet (tampon d'etat) ;
+      - hors collage : Entree (CR/LF) valide, backspace, Ctrl+D vide = EOF,
+        fleches haut/bas = historique si readline est la ;
+      - sans tty : retombe sur input() (comportement historique).
+    Le retour est strippé par l'appelant comme avant.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return input(prompt)
+    try:
+        import termios
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except Exception:
+        return input(prompt)
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    cbreak = termios.tcgetattr(fd)
+    cbreak[3] = cbreak[3] & ~(termios.ECHO | termios.ICANON)
+    cbreak[6][termios.VMIN] = 1
+    cbreak[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, cbreak)
+    buf = bytearray()
+    hist = []
+    try:
+        import readline as _rl
+        hist = [_rl.get_history_item(i) for i in range(1, _rl.get_current_history_length() + 1)]
+    except Exception:
+        hist = []
+    hist_pos = len(hist)  # position courante dans l'historique (len = ligne en cours)
+    saved = b""           # ligne en cours sauvegardee pendant la navigation
+    paste = False
+    esc_state = b""       # accumulateur d'echappement en cours (ESC, ESC[, ...)
+    try:
+        while True:
+            try:
+                ch = os.read(fd, 1)
+            except OSError:
+                raise EOFError
+            if not ch:
+                raise EOFError
+            b0 = ch[0]
+            # --- accumulateur d'echappement (sequences fragmentees gerees) ---
+            if esc_state or b0 == 0x1b:
+                esc_state += ch
+                # marqueurs de collage completes ?
+                if esc_state.endswith(b"[200~"):
+                    paste = True
+                    esc_state = b""
+                    continue
+                if esc_state.endswith(b"[201~"):
+                    paste = False
+                    esc_state = b""
+                    # fin du collage : PAS de validation automatique ;
+                    # on reste en saisie (la vraie Entree validera).
+                    continue
+                # fuite possible ?
+                if len(esc_state) > 16:
+                    esc_state = b""
+                    continue
+                # lettre finale d'une sequence CSI/SS3 ?
+                if len(esc_state) >= 2 and 0x40 <= b0 <= 0x7e and esc_state not in (b"\x1b", b"\x1b[", b"\x1bO"):
+                    seq = esc_state
+                    esc_state = b""
+                    if not paste:
+                        if seq in (b"\x1b[A", b"\x1bOA"):  # haut : historique
+                            if hist and hist_pos > 0:
+                                if hist_pos == len(hist):
+                                    saved = bytes(buf)
+                                hist_pos -= 1
+                                buf = bytearray(hist[hist_pos].encode("utf-8", "replace"))
+                                sys.stdout.write("\r\x1b[K" + prompt + bytes(buf).decode("utf-8", "replace")); sys.stdout.flush()
+                        elif seq in (b"\x1b[B", b"\x1bOB"):  # bas
+                            if hist and hist_pos < len(hist):
+                                hist_pos += 1
+                                buf = bytearray(saved) if hist_pos == len(hist) else bytearray(hist[hist_pos].encode("utf-8", "replace"))
+                                sys.stdout.write("\r\x1b[K" + prompt + bytes(buf).decode("utf-8", "replace")); sys.stdout.flush()
+                    continue
+                if len(esc_state) == 1:
+                    # ESC vient d'arriver : on attend la suite (prochain octet)
+                    continue
+                # suite intermediaire (ESC[ sans finale, parametres...) : continuer
+                # sauf si c'est un ESC seul suivi d'un octet non-[ : traite plus bas
+                if len(esc_state) == 2 and esc_state[1:2] not in (b"[", b"O"):
+                    esc_state = b""
+                    continue
+                continue
+            # --- hors echappement ---
+            if paste:
+                if b0 in (0x0d, 0x0a):
+                    if buf and buf[-1] == 0x0a:
+                        continue  # CRLF colle : un seul saut de ligne
+                    buf.append(0x0a)
+                    sys.stdout.write("\n"); sys.stdout.flush()
+                    continue
+                buf.append(b0)
+                sys.stdout.write(ch.decode("utf-8", "replace")); sys.stdout.flush()
+                continue
+            # --- saisie normale ---
+            if b0 in (0x0d, 0x0a):
+                sys.stdout.write("\n"); sys.stdout.flush()
+                return bytes(buf).decode("utf-8", "replace")
+            if b0 in (0x7f, 0x08):
+                if buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b"); sys.stdout.flush()
+                continue
+            if b0 == 0x04:  # Ctrl+D sur ligne vide = EOF (comme input)
+                if not buf:
+                    raise EOFError
+                continue
+            if b0 >= 0xc0:  # caractere utf-8 multioctet
+                need = 1 if b0 >= 0xf0 else 2 if b0 >= 0xe0 else 1
+                extra = os.read(fd, need) if need else b""
+                buf.extend(ch); buf.extend(extra)
+                sys.stdout.write((ch + extra).decode("utf-8", "replace")); sys.stdout.flush()
+                continue
+            buf.append(b0)
+            sys.stdout.write(ch.decode("utf-8", "replace")); sys.stdout.flush()
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except Exception:
+            pass
+
+
 def _history_save():
     if readline is None:
         return
@@ -95,6 +228,28 @@ def _history_save():
         pass
 
 _readline_setup()
+
+# Bracketed paste : le terminal entoure un collage de ESC[200~ ... ESC[201~,
+# ce qui permet de ne pas traiter ses retours a la ligne comme des validations.
+# Active avant la boucle principale, coupe a la sortie (voir _paste_off).
+_PASTE_ON = False
+if sys.stdin.isatty() and sys.stdout.isatty():
+    try:
+        sys.stdout.write("\x1b[?2004h"); sys.stdout.flush()
+        _PASTE_ON = True
+    except Exception:
+        _PASTE_ON = False
+
+
+def _paste_off():
+    global _PASTE_ON
+    if _PASTE_ON:
+        try:
+            sys.stdout.write("\x1b[?2004l"); sys.stdout.flush()
+        except Exception:
+            pass
+        _PASTE_ON = False
+
 
 if not cfg.API_KEY:
     console.print("[bold red]Missing OPENROUTER_API_KEY[/bold red]")
@@ -838,7 +993,7 @@ while True:
         console.print()
         _prompt = "\001\x1b[1;32m\002You\001\x1b[0m\002 "
         try:
-            q = input(_prompt).strip()
+            q = _read_prompt_line(_prompt)
         except EOFError:
             raise
         _history_add(q)
@@ -848,6 +1003,7 @@ while True:
         if low in ("exit", "quit"):
             persist()
             _history_save()
+            _paste_off()
             break
         if low in ("help", "/help"):
             console.print(HELP_TEXT)
@@ -945,6 +1101,7 @@ while True:
         except Exception:
             pass
         _history_save()
+        _paste_off()
         break
     except Exception as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
