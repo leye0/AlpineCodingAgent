@@ -281,6 +281,8 @@ class SelectionModal:
                         if ai < len(self.actions) - 1:
                             t.append(" ")
                 lines.append(t)
+                if pos < len(vis) - 1:
+                    lines.append(Text(""))  # ligne vide entre chaque item
         # pied d'aide (toujours la meme place : hauteur stable)
         _add_word = "n" if "New" in self.add_label else "a"
         help_t = Text("up/down ou j/k: ligne  Tab ou <-/->: boutons  Enter: valider  "
@@ -422,8 +424,8 @@ class SelectionModal:
                 self.focus = "header-exit"
                 return self._activate(vis)
             return False
-        item_row0 = 4  # 1=bordure, 2=entete, 3=vide, 4=1er item
-        pos = y_rel - item_row0
+        item_row0 = 4  # 1=bordure, 2=entete, 3=vide, 4=1er item ; pas = item + ligne vide
+        pos = (y_rel - item_row0) // 2
         if 0 <= pos < len(vis):
             self.idx = vis[pos][0]
             self.focus = "list"
