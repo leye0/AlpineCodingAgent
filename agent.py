@@ -1,3 +1,24 @@
+# --- Animation d'attente au lancement -------------------------------------
+# Le demarrage est long (imports rich/requests, ouverture de session) :
+# on affiche tout de suite un mini-spinner, AVANT les imports lourds,
+# puis on le remplace par la confirmation quand tout est pret.
+import sys as _sys_boot
+_BOOT_TTY = _sys_boot.stdout.isatty()
+if _BOOT_TTY:
+    _sys_boot.stdout.write("\x1b[?25l[X]()/\\| Agent...\r")
+    _sys_boot.stdout.flush()
+
+
+def _boot_done(msg=None):
+    """Termine l'animation de demarrage : efface la ligne, montre le curseur,
+    et affiche la confirmation (si fournie) avant le Panel d'accueil."""
+    if _BOOT_TTY:
+        _sys_boot.stdout.write("\r\x1b[K\x1b[?25h")
+        _sys_boot.stdout.flush()
+    if msg:
+        print(msg)
+
+
 import select
 import sys
 import threading
@@ -18,6 +39,20 @@ from media import capabilities_report
 from sessions import SessionStore, validate_name
 
 console = Console()
+
+# L'animation de demarrage tourne pendant le chargement (imports suivants) :
+# une frise simple, toutes les 100 ms, tant que le demarrage n'est pas termine.
+_boot_stop = threading.Event()
+if _BOOT_TTY:
+    def _boot_spin():
+        frames = "|/-\\"
+        i = 0
+        while not _boot_stop.is_set():
+            _sys_boot.stdout.write("\r[X] Agent... " + frames[i % len(frames)])
+            _sys_boot.stdout.flush()
+            i += 1
+            _boot_stop.wait(0.12)
+    threading.Thread(target=_boot_spin, daemon=True).start()
 
 # --- Historique ↑/↓ du prompt de l'agent ---------------------------------
 HISTFILE = cfg.BASE_DIR / ".agent_history"
@@ -500,6 +535,8 @@ if _last:
 else:
     make_session(None)
 
+_boot_stop.set()
+_boot_done()
 console.print(
     Panel.fit(
         f"Model: {cfg.MODEL} | Session: {session['name']} | /new | /help | exit",
