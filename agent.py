@@ -334,12 +334,14 @@ console.print(
 
 while True:
     try:
-        # Label Rich SANS saisie : si le prompt contient ANSI/\n, readline les
-        # compte comme visibles et le wrap repart sur la 1ere ligne (curseur casse).
-        # -> on affiche le label, puis input() nu (readline gere alors juste la ligne).
-        console.print("\n[bold green]You[/bold green]", end=" ")
+        # Prompt : label DANS input(), avec marqueurs readline \001/\002 autour des
+        # ANSI (sinon readline les compte comme visibles -> wrap casse). Imprimer le
+        # label AVANT input() vide ne marche pas : readline se croit en colonne 0 et
+        # efface le label des la 1ere frappe. Pas de \n non plus (meme raison).
+        console.print()
+        _prompt = "\001\x1b[1;32m\002You\001\x1b[0m\002 "
         try:
-            q = input().strip()
+            q = input(_prompt).strip()
         except EOFError:
             raise
         _history_add(q)
