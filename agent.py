@@ -376,22 +376,19 @@ while True:
             make_session(None)
         # 1) le message user part DIRECTEMENT sur disque (une ligne appendee).
         store.append_message(session["name"], {"role": "user", "content": q})
-        # 2) tour en streaming : l'historique est relu du disque ligne par ligne,
-        #    la reponse SSE est affichee au fil des deltas (aucun Panel a la fin).
-        console.print("[bold blue]Agent[/bold blue]")
+        # 2) tour en streaming (reseau + disque), affichage restaure :
+        #    spinner "Thinking..." pendant le tour, reponse finale en Panel.
         try:
-            run_turn(
-                cfg.MODEL,
-                session["name"],
-                store=store,
-                on_delta=lambda t: sys.stdout.write(t),
-            )
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-        except Exception as e:
-            sys.stdout.write("\n")
+            with console.status("Thinking...", spinner="dots"):
+                reply = run_turn(
+                    cfg.MODEL,
+                    session["name"],
+                    store=store,
+                )
+        except Exception:
             store.truncate_last_if_user(session["name"])
             raise
+        console.print(Panel(Markdown(reply or "(empty)"), title="Agent", border_style="blue"))
         # 3) seule la meta est flushsee (une ligne _meta_update ajoutee au .jsonl).
         persist()
     except (KeyboardInterrupt, EOFError):
