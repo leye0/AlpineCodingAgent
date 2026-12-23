@@ -68,6 +68,7 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
     try:
         r.raise_for_status()
         content_parts = []
+        reasoning_parts = []
         tool_calls = {}  # index -> {"id","type","function":{"name","arguments"}}
         finish_reason = None
         usage = None
@@ -95,13 +96,16 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
                 delta = choice.get("delta") or choice.get("message") or {}
                 reasoning = delta.get("reasoning") or delta.get("reasoning_content") or delta.get("thinking")
                 if reasoning:
+                    reasoning_parts.append(str(reasoning))
                     if on_reasoning:
-                        on_reasoning(str(reasoning))
+                        # SNAPSHOT courant (remplacement), jamais le fragment seul :
+                        # l'UI remplace tout le bloc Thinking a chaque delta.
+                        on_reasoning("".join(reasoning_parts))
                 text = delta.get("content")
                 if text:
                     content_parts.append(text)
                     if on_delta:
-                        on_delta(text)
+                        on_delta("".join(content_parts))
                 for tc in delta.get("tool_calls") or []:
                     slot = tool_calls.setdefault(
                         tc.get("index", len(tool_calls)),

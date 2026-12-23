@@ -331,8 +331,11 @@ def _live_panel(state):
     Meme Panel qu'en reponse finale, mais redessine a chaque delta (Live.update).
     Compatible Rich sans Group : les lignes pendant le thinking sont un Text compose.
     """
+    # state["reasoning"]/["content"] sont des snapshots REMPLACES a chaque delta
+    # (cf. api.stream_chat) : le bloc Thinking est reecrit, jamais grossi en append.
+    # Affichage borne aux dernieres lignes pour garder une boite de taille stable.
     if state["done"]:
-        return Panel(Markdown("".join(state["content"]) or "(empty)"), title="Agent", border_style="blue")
+        return Panel(Markdown(state["content"] or "(empty)"), title="Agent", border_style="blue")
     lines = Text()
     lines.append("Thinking...", style="bold")
     if state.get("warn") and (time.monotonic() - state.get("warn_at", 0.0) < 1.5):
@@ -340,17 +343,20 @@ def _live_panel(state):
         lines.append("Appuyer encore pour annuler l'appel", style="bold yellow")
     if state["reasoning"]:
         lines.append("\n")
-        lines.append("".join(state["reasoning"]), style="dim italic")
+        lines.append("\n".join(str(state["reasoning"]).splitlines()[-8:]), style="dim italic")
     if state["content"]:
         lines.append("\n")
-        lines.append("".join(state["content"]))
+        lines.append("\n".join(str(state["content"]).splitlines()[-12:]))
     if state["tools"]:
         lines.append("\n")
         lines.append(" ".join(f"[{n}]" for n in state["tools"]), style="cyan")
     # icone animee a gauche du Thinking... : vrai Spinner Rich (frames dots),
     # redessine par le Live a chaque refresh -> l'animation tourne pendant le tour.
+    from rich.console import Console as _C
     spin = Spinner("dots", text=lines, style="bold")
-    return Panel(spin, title="Agent", border_style="blue")
+    # hauteur bornee : le bloc Thinking est remplace en entier a chaque frame,
+    # jamais appendu indéfiniment (sinon l'en-tete se reimprime en boucle).
+    return Panel(spin, title="Agent", border_style="blue", height=14)
 
 
 def show_last_messages(n=2):
@@ -661,17 +667,19 @@ while True:
         #    se rafraichit pendant le thinking (spinner + reasoning + deltas en direct).
         #    Le thinking n'est pas bloque : il s'affiche dans la boite au fil des deltas,
         #    et la reponse finale reste dans la meme boite (plus de Panel separe a la fin).
-        state = {"reasoning": [], "content": [], "tools": [], "done": False, "warn": False, "warn_at": 0.0}
+        # reasoning/content = SNAPSHOTS remplaces a chaque delta (pas appendus) :
+        # le bloc Thinking se reecrit dans la meme boite, borne aux dernieres lignes.
+        state = {"reasoning": "", "content": "", "tools": [], "done": False, "warn": False, "warn_at": 0.0}
         esc = EscCanceller(state)
 
         # Le Live se rafraichit SEUL (thread interne) en relisant state :
         # aucun update() depuis le thread clavier ni depuis les callbacks,
         # ce qui supprimait les reimpressions de bordure a chaque ESC.
         def _on_delta(txt):
-            state["content"].append(txt)
+            state["content"] = txt  # snapshot recu : on REMPLACE, on n'append pas
 
         def _on_reasoning(txt):
-            state["reasoning"].append(txt)
+            state["reasoning"] = txt
 
         def _on_tool(nom):
             state["tools"].append(nom)
