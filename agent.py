@@ -206,13 +206,20 @@ class EscCanceller:
     def _reader(self):
         try:
             import termios
-            import tty
             fd = sys.stdin.fileno()
             old = termios.tcgetattr(fd)
         except Exception:
             return  # pas de tty : inactif (Ctrl+C reste disponible)
         try:
-            tty.setraw(fd)
+            # cbreak (PAS setraw) : lecture instantanee + ECHO coupe, MAIS OPOST
+            # conserve -> les \n de Rich restent traduits en \r\n par le terminal.
+            # Avec setraw, OPOST tombe : chaque frame du Live decale d'une colonne
+            # et le coin haut du Panel Agent finit hors ecran (╭ perdu).
+            cbreak = termios.tcgetattr(fd)
+            cbreak[termios.LFLAG] = cbreak[termios.LFLAG] & ~(termios.ECHO | termios.ICANON)
+            cbreak[termios.CC][termios.VMIN] = 1
+            cbreak[termios.CC][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSANOW, cbreak)
             while not self._stop.is_set():
                 r, _, _ = select.select([fd], [], [], 0.1)
                 if not r:
