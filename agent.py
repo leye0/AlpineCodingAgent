@@ -1,4 +1,7 @@
+import select
 import sys
+import threading
+import time
 try:
     import readline  # active ↑/↓ (historique) dans input()
 except ImportError:  # pragma: no cover
@@ -10,7 +13,7 @@ from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
 import cfg
-from loop import run_turn
+from loop import TurnCancelled, run_turn
 from media import capabilities_report
 from sessions import SessionStore, validate_name
 
@@ -116,6 +119,116 @@ def current_count():
     return store.count_messages(session["name"])
 
 
+class EscCanceller:
+    """Double ESC pendant un appel agent = annulation propre du tour.
+
+    - 1er ESC : affiche temporairement "Appuyer encore pour annuler l'appel"
+      dans la boite Live (state["warn"] + horodatage), puis s'efface tout seul.
+    - 2e ESC dans la fenetre (_WINDOW) : should_stop() devient vrai,
+      stream_chat coupe la lecture SSE, run_turn leve TurnCancelled.
+    - Exterieur de la fenetre : le compteur repart a zero (1er ESC a nouveau).
+
+    Lecture clavier en mode brut termios, dans un thread daemon, UNIQUEMENT
+    pendant la duree de l'appel (start/stop). Sans tty : thread inactif,
+    Ctrl+C reste le moyen d'annuler (comportement inchange).
+    """
+
+    _WINDOW = 1.5   # fenetre (s) entre les 2 ESC pour confirmer l'annulation
+    _WARN_TTL = 1.5  # duree d'affichage de l'avertissement (s)
+
+    def __init__(self, state, live_getter):
+        self.state = state
+        self._live_getter = live_getter
+        self._esc_at = 0.0
+        self.cancelled = False
+        self._stop = None
+        self._thread = None
+
+    # -- appele par le(s) callback(s) de flux : vrai si annulation confirmee
+    def should_stop(self):
+        return self.cancelled
+
+    def warn_active(self):
+        return bool(self.state.get("warn") and (time.monotonic() - self.state["warn_at"] < self._WARN_TTL))
+
+    def _press(self):
+        now = time.monotonic()
+        if self._esc_at and (now - self._esc_at) <= self._WINDOW:
+            self.cancelled = True
+            self.state["warn"] = False
+        else:
+            self._esc_at = now
+            self.state["warn"] = True
+            self.state["warn_at"] = now
+        live = self._live_getter()
+        if live is not None:
+            try:
+                live.update(_live_panel(self.state), refresh=True)
+            except Exception:
+                pass
+
+    def _reader(self):
+        try:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+        except Exception:
+            return  # pas de tty : inactif (Ctrl+C reste disponible)
+        try:
+            tty.setraw(fd)
+            while not self._stop.is_set():
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if not r:
+                    # expiration de l'avertissement : on rafraichit pour l'effacer
+                    if self.state.get("warn") and not self.warn_active():
+                        self.state["warn"] = False
+                        live = self._live_getter()
+                        if live is not None:
+                            try:
+                                live.update(_live_panel(self.state), refresh=True)
+                            except Exception:
+                                pass
+                    continue
+                try:
+                    ch = os.read(fd, 1)
+                except OSError:
+                    break
+                if not ch:
+                    break
+                if ch == b"\x1b":
+                    # sequence CSI/SS3 (fleches etc.) ? on la consomme sans compter
+                    r2, _, _ = select.select([fd], [], [], 0.02)
+                    if r2:
+                        os.read(fd, 2)
+                        continue
+                    self._press()
+                    if self.cancelled:
+                        break
+                elif ch == b"\x03":  # Ctrl+C en mode brut = SIGINT manuel
+                    self.cancelled = True
+                    break
+                # toute autre touche : ignoree pendant l'appel
+        except Exception:
+            pass
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            except Exception:
+                pass
+
+    def __enter__(self):
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+        return False
+
+
 def _live_panel(state):
     """La boite Agent en Live : spinner + reasoning + texte recu, rafraichis en direct.
 
@@ -129,6 +242,9 @@ def _live_panel(state):
     lines = Text()
     lines.append("⠋ ", style="bold")
     lines.append("Thinking...", style="bold")
+    if state.get("warn"):
+        lines.append("\n")
+        lines.append("Appuyer encore pour annuler l'appel", style="bold yellow")
     if state["reasoning"]:
         lines.append("\n")
         lines.append("".join(state["reasoning"]), style="dim italic")
@@ -447,7 +563,9 @@ while True:
         #    se rafraichit pendant le thinking (spinner + reasoning + deltas en direct).
         #    Le thinking n'est pas bloque : il s'affiche dans la boite au fil des deltas,
         #    et la reponse finale reste dans la meme boite (plus de Panel separe a la fin).
-        state = {"reasoning": [], "content": [], "tools": [], "done": False}
+        state = {"reasoning": [], "content": [], "tools": [], "done": False, "warn": False, "warn_at": 0.0}
+        _live_ref = [None]
+        esc = EscCanceller(state, lambda: _live_ref[0])
 
         def _on_delta(txt):
             state["content"].append(txt)
@@ -461,21 +579,36 @@ while True:
             state["tools"].append(nom)
             live.update(_live_panel(state), refresh=True)
 
+        cancelled = False
         try:
             with Live(_live_panel(state), console=console, refresh_per_second=8, transient=False) as live:
-                reply = run_turn(
-                    cfg.MODEL,
-                    session["name"],
-                    store=store,
-                    on_delta=_on_delta,
-                    on_reasoning=_on_reasoning,
-                    on_tool=_on_tool,
-                )
+                _live_ref[0] = live
+                with esc:
+                    try:
+                        reply = run_turn(
+                            cfg.MODEL,
+                            session["name"],
+                            store=store,
+                            on_delta=_on_delta,
+                            on_reasoning=_on_reasoning,
+                            on_tool=_on_tool,
+                            should_stop=esc.should_stop,
+                        )
+                    except TurnCancelled:
+                        cancelled = True
                 state["done"] = True
                 live.update(_live_panel(state), refresh=True)
+        except TurnCancelled:
+            cancelled = True
         except Exception:
             store.truncate_last_if_user(session["name"])
             raise
+        if cancelled:
+            # double ESC : on retire le message user orphelin, la session reste propre.
+            store.truncate_last_if_user(session["name"])
+            console.print("[yellow]Appel annule.[/yellow]")
+            persist()
+            continue
         # 3) seule la meta est flushsee (une ligne _meta_update ajoutee au .jsonl).
         persist()
     except (KeyboardInterrupt, EOFError):

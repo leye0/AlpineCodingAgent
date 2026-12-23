@@ -18,7 +18,11 @@ from media import MEDIA_TOOLS, describe_audio, generate_image, speak
 TOOLS = SH_TOOLS + MEDIA_TOOLS
 
 
-def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None):
+class TurnCancelled(Exception):
+    """Tour annule par l'utilisateur (double ESC) : rien n'est appendu apres."""
+
+
+def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None, should_stop=None):
     """Execute un tour complet pour la session `session_name` (fichier .jsonl).
 
     store    : SessionStore (defaut : lu paresseusement depuis cfg.SESSIONS_DIR)
@@ -52,13 +56,18 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
             tools=TOOLS,
             on_delta=on_delta,
             on_reasoning=on_reasoning,
+            should_stop=should_stop,
         )
+        if should_stop is not None and should_stop():
+            raise TurnCancelled()
         msg.pop("_finish_reason", None)
         store.append_message(session_name, msg)  # une ligne sur disque, avant tout outil
         calls = msg.get("tool_calls") or []
         if not calls:
             return msg.get("content") or ""
         for c in calls:
+            if should_stop is not None and should_stop():
+                raise TurnCancelled()
             fn = c.get("function", {})
             raw = fn.get("arguments") or "{}"
             try:

@@ -56,7 +56,7 @@ def _post_stream(model, message_sources, tools=None, timeout=90):
     return r
 
 
-def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, on_reasoning=None):
+def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, on_reasoning=None, should_stop=None):
     """Chat en streaming SSE. on_delta(texte) est rappele au fil des deltas.
 
     Renvoye le message assistant assemble : {"role":"assistant","content":str,"tool_calls":[...]|None}
@@ -69,6 +69,8 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
         tool_calls = {}  # index -> {"id","type","function":{"name","arguments"}}
         finish_reason = None
         for raw in r.iter_lines():
+            if should_stop is not None and should_stop():
+                break  # annulation demandee (double ESC) : on arrete proprement
             if not raw:
                 continue
             line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
