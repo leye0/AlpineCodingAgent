@@ -143,6 +143,15 @@ def load_session(name):
     par loop.run_turn a chaque tour. Aucune liste `messages` n'est construite.
     """
     global session
+    # Reparation avant usage : retire sur disque les lignes orphelines
+    # (assistant sans reponse 'tool', 'tool' isoles, lignes tronquees) qui
+    # feraient partir chaque tour en 400 OpenRouter. No-op si rien a retirer.
+    try:
+        _st = store.sanitize(name)
+        if _st.get("removed"):
+            print(f"[dim]Session reparee : {_st['removed']} ligne(s) orpheline(s) retiree(s).[/dim]")
+    except Exception:
+        pass  # le filtre d'envoi (loop.history) protegera de toute facon
     meta = store.load_meta(name)  # 1 passe ligne par ligne, messages non lus
     session = meta
     if meta.get("model"):
@@ -909,10 +918,16 @@ while True:
         except TurnCancelled:
             cancelled = True
         except Exception:
+            # exception pendant un outil notamment : l'assistant deja appendu
+            # peut etre orphelin -> sanitize (couvre user orphelin + queues
+            # incomplete tool_call), puis truncate_last_if_user en filet.
+            store.sanitize(session["name"])
             store.truncate_last_if_user(session["name"])
             raise
         if cancelled:
-            # double ESC : on retire le message user orphelin, la session reste propre.
+            # double ESC : sanitize retire le user orphelin ET tout assistant
+            # a tool_calls incomplet laisse par l'annulation en boucle d'outils.
+            store.sanitize(session["name"])
             store.truncate_last_if_user(session["name"])
             console.print("[yellow]Appel annule.[/yellow]")
             persist()

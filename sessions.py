@@ -26,6 +26,106 @@ LEGACY_EXT = ".json"
 _CHUNK = 8192
 
 
+
+# --- validation / nettoyage des paires assistant(tool_calls) <-> tool -------
+# Cause classique du 400 OpenRouter ("No tool output found for function
+# call ...") : un assistant a tool_calls dont les reponses 'tool' manquent
+# (tour annule/kille entre l'append de l'assistant et ceux des resultats),
+# ou l'inverse ('tool' orphelin/doublon). Les helpers ci-dessous detectent
+# et retirent ces lignes, que ce soit a l'envoi ou sur disque.
+
+def _tc_ids(msg):
+    """Ids des tool_calls d'un message assistant (liste, vides exclus)."""
+    out = []
+    for c in msg.get("tool_calls") or []:
+        if isinstance(c, dict):
+            cid = c.get("id")
+            if cid:
+                out.append(cid)
+    return out
+
+
+def valid_tool_ids(msg):
+    """Ids uniques (ordre conserve) des tool_calls bien formes d'un assistant."""
+    seen = set()
+    out = []
+    for cid in _tc_ids(msg):
+        if cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def iter_valid_messages(messages):
+    """Filtre un iterateur de messages : ne laisse passer que des paires
+    assistant(tool_calls) -> tool completes, dans l'ordre.
+
+    - assistant a tool_calls sans toutes ses reponses 'tool' avant le
+      message suivant (ou la fin) : supprime (lui + reponses partielles) ;
+    - 'tool' sans assistant en attente, ou en doublon : supprime ;
+    - tool_call sans id / id duplique dans le meme assistant : retire de
+      l'assistant (si plus aucun appel valide, redevient un assistant texte).
+    Memoire bornee a UN assistant + ses reponses ; entree jamais materialisee.
+    Yields les messages tels quels (sauf assistant dont les tool_calls ont
+    ete nettoyes : copie adaptee, jamais la mutation de l'original).
+    """
+    pending = None        # assistant a tool_calls en attente de ses 'tool'
+    pending_ids = []      # ids attendus (uniques, ordre d'origine)
+    answered = set()      # ids deja recus
+    buf = []              # reponses 'tool' recues mais pas encore emises
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            ids = valid_tool_ids(m)
+            if not ids:
+                # aucun appel exploitable : assistant texte ordinaire
+                if pending is not None:
+                    pending = None; pending_ids = []; answered = set(); buf.clear()
+                yield m
+                continue
+            # un precedent assistant jamais complete est abandonne
+            buf.clear()
+            # retirer les appels sans id / en doublon si besoin (copie)
+            if len(ids) != len(m.get("tool_calls") or []):
+                keep = set(ids)
+                m2 = dict(m)
+                m2["tool_calls"] = [
+                    c for c in (m.get("tool_calls") or [])
+                    if isinstance(c, dict) and c.get("id") in keep
+                ]
+                # ne garder qu'une occurrence par id
+                seen2 = set(); uniq = []
+                for c in m2["tool_calls"]:
+                    if c["id"] not in seen2:
+                        seen2.add(c["id"]); uniq.append(c)
+                m2["tool_calls"] = uniq
+                m = m2
+            pending = m
+            pending_ids = ids
+            answered = set()
+            continue
+        if role == "tool":
+            tid = m.get("tool_call_id")
+            if pending is None or tid not in pending_ids or tid in answered:
+                continue  # orphelin ou doublon : jamais emis
+            answered.add(tid)
+            buf.append(m)
+            if len(answered) == len(pending_ids):
+                yield pending
+                for t in buf:
+                    yield t
+                buf.clear()
+                pending = None; pending_ids = []; answered = set()
+            continue
+        # tout autre message : un assistant orphelin en attente est abandonne
+        if pending is not None:
+            pending = None; pending_ids = []; answered = set(); buf.clear()
+        yield m
+    # fin : un assistant orphelin eventuel n'est jamais emis
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -510,6 +610,191 @@ class SessionStore:
             fh.flush()
             os.fsync(fh.fileno())
         return True
+
+    def truncate_last_if_incomplete_toolcall(self, name):
+        """Retire la queue incomplete d'un tour annule en pleine boucle d'outils.
+
+        Cas : un assistant avec tool_calls a ete appendu (fsync immediat),
+        mais l'annulation (double ESC) survient AVANT l'append des reponses
+        'tool' correspondantes. Sans ce nettoyage, l'historique contient un
+        tool_call orphelin -> OpenRouter repond 400 "No tool output found
+        for function call ..." a TOUS les tours suivants de la session.
+
+        Balaye le fichier (decale de la derniere ligne de message + role),
+        puis truncate() : O(1) memoire, aucune reecriture.
+        Ne retire QUE si la derniere ligne de message est un assistant a
+        tool_calls non vides (ses reponses tool sont donc absentes) ; dans
+        ce cas on retire aussi les eventuelles reponses tool partielles
+        qui precederaient immediatement (assistant + k tool sur n appels).
+        Retourne True si quelque chose a ete retire.
+        """
+        path = self._ensure_jsonl(name)
+        # Balayage avant : garder (offset, role, nb tool_calls) des 2 dernieres
+        # lignes de message, plus le nombre de lignes de message totales.
+        prev = None          # (offset, role, n_tc) de l'avant-derniere ligne
+        last = None          # (offset, role, n_tc) de la derniere ligne
+        partial_start = None  # offset de l'assistant si la queue est assistant+tool*
+        tail_tools = 0        # nb de 'tool' consecutifs en fin de fichier
+        last_assistant_calls = 0  # nb d'appels du dernier assistant a tool_calls
+        with open(path, "rb") as fh:
+            while True:
+                pos = fh.tell()
+                line = fh.readline()
+                if not line:
+                    break
+                if not line.strip() or line.startswith(b'{"_meta'):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                role = obj.get("role")
+                entry = (pos, role, len(obj.get("tool_calls") or []))
+                if role == "tool":
+                    tail_tools += 1
+                else:
+                    tail_tools = 0
+                prev, last = last, entry
+                if role == "assistant" and entry[2]:
+                    partial_start = pos
+                    tail_tools = 0
+                    last_assistant_calls = entry[2]
+        cut = None
+        if last is not None and last[1] == "assistant" and last[2]:
+            cut = last[0]  # assistant orphelin seul en queue (0 reponse)
+        elif last is not None and last[1] == "tool" and partial_start is not None and tail_tools:
+            # queue = assistant(tc) + k reponses tool : complet seulement si
+            # k == nombre d'appels de cet assistant. Sinon (k < n) il manque
+            # des reponses -> orphelin -> retirer depuis l'assistant.
+            # (partial_start est l'offset de l'assistant de queue ; on recupere
+            # son nombre d'appels via last_assistant_calls.)
+            if tail_tools < last_assistant_calls:
+                cut = partial_start
+        if cut is None:
+            return False
+        with open(path, "r+b") as fh:
+            fh.truncate(cut)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return True
+
+    def sanitize(self, name, backup=True):
+        """Repare le fichier de session sur disque : retire les lignes qui
+        rendent l'historique invalide pour l'API (assistant a tool_calls sans
+        ses reponses 'tool', 'tool' orphelins/doublons, lignes JSON
+        corrompues/trunquees), en UNE passe streaming ligne par ligne.
+
+        Ecriture atomique : nouveau contenu dans un temporaire du meme
+        repertoire (metas en tete, messages valides ensuite), fsync, puis
+        os.replace(). Avant remplacement, copie `<session>.jsonl.bak` si des
+        lignes sont retirees et backup=True. Les _meta/_meta_update sont
+        conservees (regroupees en tete, dans l'ordre rencontre : sans effet,
+        le scan de meta les gere dans n'importe quel ordre apres la _meta
+        initiale). Rien n'est charge en RAM au-dela d'un assistant + ses
+        reponses (cf. iter_valid_messages).
+
+        Retourne {"removed": n, "kept": n_messages, "backup": chemin|None}.
+        Si rien n'est a retirer, le fichier n'est pas touche.
+        """
+        clean = validate_name(name)
+        path = self._ensure_jsonl(clean)
+        total_msgs = 0    # lignes de messages lues (valides ou non)
+        corrupt = 0       # lignes illisibles (JSON invalide)
+        meta_lines = []   # octets des lignes _meta*, dans l'ordre
+        fd, tmp_name = tempfile.mkstemp(dir=str(self.dir), prefix=".sanitize-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                def _source():
+                    # lit le fichier ligne par ligne ; capture les metas au
+                    # passage (leur position relative aux messages n'a pas
+                    # d'importance pour la validite de l'historique)
+                    nonlocal total_msgs, corrupt
+                    with open(path, "rb") as fh:
+                        for raw in fh:
+                            if not raw.strip():
+                                continue
+                            stripped = raw.strip()
+                            if stripped.startswith(b'{"_meta'):
+                                meta_lines.append(stripped)
+                                continue
+                            total_msgs += 1
+                            try:
+                                obj = json.loads(stripped.decode("utf-8"))
+                            except (ValueError, UnicodeDecodeError):
+                                corrupt += 1
+                                continue
+                            yield obj
+                kept = 0
+                for m in iter_valid_messages(_source()):
+                    kept += 1
+                    out.write(_dump(m))
+                # metas en tete : on les a capturees mais elles doivent
+                # preceder les messages -> on re-ecrit en tete du tmp via
+                # un second temporaire simple (copie par blocs).
+                out.flush()
+                os.fsync(out.fileno())
+            removed = total_msgs - kept
+            # "changed" : lignes retirees OU contenu modifie sans retrait de
+            # ligne (tool_calls nettoyes : id vide/doublon retires d'un
+            # assistant conserve). On compare les octets messages du tmp a
+            # ceux du fichier d'origine (hors metas) : seulement si differents.
+            changed = removed > 0 or corrupt > 0
+            if not changed:
+                with open(tmp_name, "rb") as ftmp, open(path, "rb") as forg:
+                    # compare les messages valides du tmp aux messages du
+                    # fichier d'origine, en ignorant les lignes _meta*
+                    def _msgs_only(fh):
+                        for raw in fh:
+                            st = raw.strip()
+                            if st and not st.startswith(b'{"_meta'):
+                                yield st
+                    if list(_msgs_only(ftmp)) != list(_msgs_only(forg)):
+                        changed = True
+            if not changed:
+                os.unlink(tmp_name)
+                return {"removed": 0, "kept": kept, "backup": None}
+            # fichier final = metas (en tete) + messages valides du tmp
+            fd2, tmp2_name = tempfile.mkstemp(dir=str(self.dir), prefix=".sanitize2-", suffix=".tmp")
+            try:
+                with os.fdopen(fd2, "wb") as out:
+                    for ml in meta_lines:
+                        out.write(ml + b"\n")
+                    with open(tmp_name, "rb") as fin:
+                        for chunk in iter(lambda: fin.read(_CHUNK), b""):
+                            out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+                backup_path = None
+                if backup:
+                    backup_path = path.with_suffix(EXT + ".bak")
+                    with open(path, "rb") as src, open(backup_path, "wb") as dst:
+                        for chunk in iter(lambda: src.read(_CHUNK), b""):
+                            dst.write(chunk)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                os.replace(tmp2_name, path)
+            finally:
+                for f in (tmp_name, tmp2_name):
+                    try:
+                        os.unlink(f)
+                    except OSError:
+                        pass
+            try:  # durabilite du replace : fsync du repertoire
+                dfd = os.open(str(self.dir), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+            return {"removed": removed, "kept": kept,
+                    "backup": str(backup_path) if backup_path else None}
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def delete(self, name):
         clean = validate_name(name)

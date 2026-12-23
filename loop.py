@@ -13,7 +13,7 @@ import json
 import usage as usage_mod
 
 from api import stream_chat
-from sessions import SessionStore
+from sessions import SessionStore, iter_valid_messages
 from sh_tool import TOOLS as SH_TOOLS, run_sh
 from media import MEDIA_TOOLS, describe_audio, generate_image, speak
 from commands import COMMANDS, run_tool as _run_cmd_tool
@@ -42,13 +42,22 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
 
     def history():
         yield dict(SYSTEM_MSG)
+        # iter_valid_messages ne laisse passer que des paires completes
+        # assistant(tool_calls) -> tool : un orphelin au sol (tour annule/
+        # kille, crash) ne peut plus provoquer de 400 OpenRouter, meme si
+        # sanitize() n'a pas encore ete lance. Buffer borne a un message.
         first = True
-        for m in store.iter_messages(session_name):  # relu ligne par ligne depuis le disque
-            if first and m.get("role") == "system":
+
+        def _raw():
+            nonlocal first
+            for m in store.iter_messages(session_name):  # relu ligne par ligne
+                if first and m.get("role") == "system":
+                    first = False
+                    continue  # system deja envoye ci-dessus : pas de doublon
                 first = False
-                continue  # system deja envoye ci-dessus : pas de doublon
-            first = False
-            yield m
+                yield m
+
+        yield from iter_valid_messages(_raw())
 
     step = 0
     while step < max_steps:
@@ -62,6 +71,7 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
             should_stop=should_stop,
         )
         if should_stop is not None and should_stop():
+            # annule avant tout append : rien a nettoyer sur disque
             raise TurnCancelled()
         msg.pop("_finish_reason", None)
         _usage = msg.pop("usage", None)
@@ -78,6 +88,10 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_r
             return msg.get("content") or ""
         for c in calls:
             if should_stop is not None and should_stop():
+                # annulation EN PLEINE boucle d'outils : l'assistant deja
+                # appendu sur disque deviendrait orphelin (ses reponses tool
+                # n'arriveront jamais) -> on le retire, sinon 400 a vie.
+                store.truncate_last_if_incomplete_toolcall(session_name)
                 raise TurnCancelled()
             fn = c.get("function", {})
             raw = fn.get("arguments") or "{}"
