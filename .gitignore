@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 sessions/
 .env
+media/
+.agent_history

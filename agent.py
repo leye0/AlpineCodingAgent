@@ -9,6 +9,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 import cfg
 from loop import run_turn
+from media import capabilities_report
 from sessions import SessionStore, validate_name
 
 console = Console()
@@ -126,6 +127,7 @@ HELP_TEXT = """[bold]Commandes disponibles :[/bold]
   /session load [nom]         Charge une session (↑/↓ si pas de nom)
   ↑ / ↓                       Historique des commandes saisies
   /model <id>                 Change de modèle
+  /capabilities               Modeles auto pour image / voix / ecoute
   clear                       Réinitialise la conversation (nouvelle session)
   exit | quit                 Quitter (la session est sauvegardée)
   /help                       Aide"""
@@ -361,6 +363,9 @@ while True:
             continue
         if parts and parts[0].lower() == "/session":
             cmd_session(parts[1:])
+            continue
+        if low == "/capabilities":
+            console.print(capabilities_report())
             continue
         if low.startswith("/model "):
             cfg.MODEL = q.split(" ", 1)[1].strip()

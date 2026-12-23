@@ -12,7 +12,10 @@ import json
 
 from api import stream_chat
 from sessions import SessionStore
-from sh_tool import TOOLS, run_sh
+from sh_tool import TOOLS as SH_TOOLS, run_sh
+from media import MEDIA_TOOLS, describe_audio, generate_image, speak
+
+TOOLS = SH_TOOLS + MEDIA_TOOLS
 
 
 def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
@@ -59,8 +62,15 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
                 args = json.loads(raw) if isinstance(raw, str) else raw
             except ValueError:
                 args = {}
-            if fn.get("name") == "sh":
+            name = fn.get("name")
+            if name == "sh":
                 res = run_sh(str(args.get("cmd", "")))
+            elif name == "generate_image":
+                res = generate_image(str(args.get("prompt", "")))
+            elif name == "speak":
+                res = speak(str(args.get("text", "")), voice=args.get("voice"), kind=str(args.get("kind") or "speech"))
+            elif name == "describe_audio":
+                res = describe_audio(str(args.get("path", "")), question=args.get("question"))
             else:
                 res = '{"error":"unknown tool"}'
             store.append_message(
