@@ -71,6 +71,9 @@ HELP_TEXT = """[bold]Commandes disponibles :[/bold]
   /session load <nom>         Charge une session sauvegardée
   /session save [nom]         Sauvegarde (sous un autre nom si précisé)
   /session delete <nom>       Supprime une session sauvegardée
+  /new [nom]                  Raccourci : nouvelle session
+  /sessions                   Raccourci : /session list
+  /load <nom>                 Raccourci : /session load <nom>
   /model <id>                 Change de modèle
   clear                       Réinitialise la conversation (nouvelle session)
   exit | quit                 Quitter (la session est sauvegardée)
@@ -176,7 +179,7 @@ else:
 
 console.print(
     Panel.fit(
-        f"Model: {cfg.MODEL} | Session: {session['name']} | /help | clear | exit",
+        f"Model: {cfg.MODEL} | Session: {session['name']} | /new | /help | exit",
         border_style="cyan",
     )
 )
@@ -198,6 +201,15 @@ while True:
             console.print(f"Conversation réinitialisée — nouvelle session : [bold]{session['name']}[/bold]")
             continue
         parts = q.split()
+        if parts and parts[0].lower() == "/new":
+            cmd_session(["new", *parts[1:]])
+            continue
+        if parts and parts[0].lower() == "/sessions":
+            cmd_session(["list"])
+            continue
+        if parts and parts[0].lower() == "/load":
+            cmd_session(["load", *parts[1:]])
+            continue
         if parts and parts[0].lower() == "/session":
             cmd_session(parts[1:])
             continue
@@ -211,7 +223,7 @@ while True:
             reply = run_turn(cfg.MODEL, messages)
         console.print(Panel(Markdown(reply or "(empty)"), title="Agent", border_style="blue"))
         persist()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         persist()
         break
     except Exception as e:
