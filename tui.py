@@ -62,7 +62,13 @@ def _item_sub(item):
         parts = []
         for k in ("count", "model", "updated_at", "meta", "detail"):
             if item.get(k):
-                parts.append(str(item[k]))
+                v = str(item[k])
+                # dates ISO longues -> compactes : YYYY-MM-DD HH:MM (evite le wrap
+                # qui clippait la derniere ligne de la modale)
+                if len(v) > 16 and v[4] == "-" and "T" in v:
+                    v = v[:10] + " " + (v[11:16] if len(v) > 15 else "")
+                if v:
+                    parts.append(v)
         return " -- ".join(parts)
     return ""
 
@@ -94,6 +100,18 @@ def _read_keys(fd, stop_evt):
             return
         buf += chunk
         while buf:
+            # clic souris SGR (iSH/touch) : ESC [ < b ; x ; y M (press) / m (release)
+            if buf.startswith(b"\x1b[<"):
+                _m = None
+                import re as _re
+                _mm = _re.match(rb"\x1b\[<([0-9]+);([0-9]+);([0-9]+)([Mm])", buf)
+                if _mm:
+                    _b, _x, _y, _fin = int(_mm.group(1)), int(_mm.group(2)), int(_mm.group(3)), _mm.group(4)
+                    buf = buf[_mm.end():]
+                    if _fin == b"M" and (_b & 3) == 0:
+                        yield ("mouse", _x, _y)  # bouton gauche, appui
+                    continue
+                break  # sequence incomplete : on attend la suite
             if seq_pending:
                 seq_pending = False
                 if buf[0] in (0x5b, 0x4f):  # '[' ou 'O' : fleche complete(e)
@@ -166,7 +184,7 @@ class SelectionModal:
     """
 
     def __init__(self, title, items, actions=None, on_add=None, on_exit=None,
-                 show_add=None, show_exit=True, add_label="[+ Add]",
+                 show_add=None, show_exit=True, add_label="[+ New]",
                  exit_label="[Exit]", initial=0, empty_text="(empty)",
                  filterable=False, height=None):
         self.title = title
@@ -247,24 +265,33 @@ class SelectionModal:
                             t.append(" ")
                 lines.append(t)
         # pied d'aide (toujours la meme place : hauteur stable)
+        _add_word = "n" if "New" in self.add_label else "a"
         help_t = Text("up/down ou j/k: ligne  Tab ou <-/->: boutons  Enter: valider  "
-                      + ("a: Add  " if self.show_add else "") + "q/Echap: Exit", style="dim")
+                      + (f"{_add_word}: {self.add_label.strip('[+] ').strip()}  " if self.show_add else "") + "q/Echap: Exit", style="dim")
         lines.append(Text(""))
         lines.append(help_t)
         if self.filterable and self.query:
             lines.append(Text("filter: %s_" % self.query, style="cyan"))
         body = Text("\n".join(l.plain for l in lines)) if lines else Text("")
         panel_kwargs = dict(title=self.title, border_style="cyan", style="none")
-        if self.height:
-            panel_kwargs["height"] = self.height
-        elif lines:
-            panel_kwargs["height"] = min(max(len(lines) + 2, 6), 20)
+        _h = self.height
+        if not _h and lines:
+            # lignes REELLEMENT rendues a cette largeur (wrap compris) :
+            # sinon la derniere ligne est clippee par la bordure du bas.
+            _w = width or getattr(self, "_width", None) or 80
+            _wrapped = 0
+            for _l in lines:
+                _wrapped += max(1, -(-len(_l.plain) // max(8, _w - 4)))
+            _h = min(max(_wrapped + 2, 6), 22)
+        if _h:
+            panel_kwargs["height"] = _h
         return Panel(body, **panel_kwargs)
 
     # -- boucle principale ---------------------------------------------------
     def run(self, console=None):
         """Affiche la modale et attend un choix. Rend (action, item) ou None."""
         console = console or Console()
+        self._width = getattr(console, "width", None) or 80
         if termios is None or not sys.stdin.isatty():
             return self._fallback(console)
         fd = sys.stdin.fileno()
@@ -276,6 +303,13 @@ class SelectionModal:
         termios.tcsetattr(fd, termios.TCSANOW, cbreak)
         import threading
         stop = threading.Event()
+        # mouse reporting (1000 + 1006 SGR) : certains terminaux iSH envoient
+        # les tapes tactiles comme des clics. Sans reponse du terminal :
+        # aucun effet (le clavier reste la voie fiable). Coupe a la sortie.
+        try:
+            sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
+        except Exception:
+            pass
         try:
             with Live(console=console, refresh_per_second=12, transient=False,
                       get_renderable=lambda: self.render()) as live:
@@ -295,6 +329,10 @@ class SelectionModal:
                                 pass
                             break
         finally:
+            try:
+                sys.stdout.write("\x1b[?1006l\x1b[?1000l"); sys.stdout.flush()
+            except Exception:
+                pass
             stop.set()
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         return self.result
@@ -321,9 +359,47 @@ class SelectionModal:
                 return ("ok", vis[n-1][1])
         return None
 
+    def _handle_mouse(self, x, y):
+        """Clic (x,y 1-based, coordonnees terminal) -> ligne/bouton touche.
+
+        Notre rendu : Panel sans marge -> ligne 1 = bordure haute, ligne 2 =
+        [+ New]/[Exit], ligne 3 = vide, puis les items (1 ligne par item apres
+        troncature), avant-derniere = aide. Un clic sur une ligne d'item la
+        selectionne et (focus boutons) active le bouton vise s'il est proche
+        a droite ; sinon il active "ok". Clic sur la ligne d'entete =
+        New / Exit selon la colonne. Hors zone : ignore.
+        """
+        vis = self._visible()
+        if y == 2:  # ligne d'entete : boutons a gauche
+            if self.show_add and x <= 10:
+                self.focus = "header-add"
+                self._activate_header()
+            elif self.show_exit and not self.show_add and x <= 10:
+                self.focus = "header-exit"
+                return self._activate(vis)
+            elif self.show_exit and x > 10:
+                self.focus = "header-exit"
+                return self._activate(vis)
+            return False
+        item_row0 = 4  # 1=bordure, 2=entete, 3=vide, 4=1er item
+        pos = y - item_row0
+        if 0 <= pos < len(vis):
+            self.idx = vis[pos][0]
+            self.focus = "list"
+            # clic tres a droite : viser le dernier bouton affiche (Delete)
+            width = getattr(self, "_width", 80) or 80
+            if self.actions and x >= width - 12:
+                self.act_idx = len(self.actions) - 1
+                self.focus = "actions"
+            return self._activate(vis)
+        return False
+
+
     # -- touches --------------------------------------------------------------
     def _handle_key(self, key):
         """Retourne True si la modale doit se fermer."""
+        if isinstance(key, tuple) and len(key) == 3 and key[0] == "mouse":
+            return self._handle_mouse(key[1], key[2])
         vis = self._visible()
         if key in ("ctrl_c",):
             self.result = None
@@ -359,7 +435,7 @@ class SelectionModal:
                 return False
             self._cycle_focus()
             return False
-        if key == "a" and self.show_add and self.focus in ("list", "header-add"):
+        if key in ("a", "n") and self.show_add and self.focus in ("list", "header-add"):
             self.focus = "header-add"
             self._activate_header()
             return False

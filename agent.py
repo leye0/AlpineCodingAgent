@@ -598,7 +598,7 @@ def pick_session_interactive(items):
         dic_items.append({
             "label": it["name"],
             "count": ("%d msg" % it.get("count", 0)),
-            "model": it.get("model") or "",
+            "model": ((it.get("model") or "").split("/")[-1]),
             "updated_at": it.get("updated_at") or "",
             "name": it["name"],
         })
