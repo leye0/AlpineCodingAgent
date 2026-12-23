@@ -126,9 +126,7 @@ def show_last_messages(n=2):
     except Exception:
         return
     if not msgs:
-        console.print("[dim]Aucun message precedent dans cette session.[/dim]")
         return
-    console.print(f"[bold]--- {len(msgs)} dernier(s) message(s) precedent(s) ---[/bold]")
     for m in msgs:
         role = m.get("role", "?")
         content = m.get("content")
@@ -142,7 +140,6 @@ def show_last_messages(n=2):
             console.print(f"[dim][tool] {content[:200]}[/dim]")
         else:
             console.print(f"[dim][{role}] {content[:200]}[/dim]")
-    console.print("[bold]--- fin de l'apercu ---[/bold]")
 
 
 HELP_TEXT = """[bold]Commandes disponibles :[/bold]
