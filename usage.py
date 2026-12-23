@@ -239,18 +239,26 @@ def format_usage_line(row, tot, model_id=None, context_used=None):
     - ↓ (down) = input   (prompt_tokens)
     - Cost in parentheses is for THIS call.
     - After "|" : cumulative totals (input/output/cost) over the journal.
-    Cached tokens and the context window live in /usage only.
+    - "Context: used/max" = current context over the SELECTED model's window
+      (catalog context_length, e.g. 239K/1.0M). Cached tokens stay in /usage.
     """
     if not row:
         return ""
     tin = int(row.get("prompt_tokens") or 0)
     tout = int(row.get("completion_tokens") or 0)
     tot = tot or {}
-    return "\u2193%d \u2191%d (%.4g$) | Total \u2193%d \u2191%d (%.4g$)" % (
+    line = "\u2193%d \u2191%d (%.4g$) | Total \u2193%d \u2191%d (%.4g$)" % (
         tin, tout, _f(row.get("cost")),
         int(tot.get("prompt") or 0), int(tot.get("completion") or 0),
         _f(tot.get("cost")),
     )
+    # Contexte courant / max du modele SELECTIONNE (catalogue, cf. context_window).
+    # Inspiration OpenCode : toujours visible, ex. Context: 239K/1.0M.
+    win = context_window(model_id or row.get("model") or "")
+    if win:
+        used = context_used if context_used is not None else (tin + tout)
+        line += " | Context: %s/%s" % (fmt_k(used), fmt_k(win))
+    return line
 
 
 def iter_rows():
