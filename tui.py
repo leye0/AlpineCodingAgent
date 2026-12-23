@@ -108,8 +108,16 @@ def _read_keys(fd, stop_evt):
                 if _mm:
                     _b, _x, _y, _fin = int(_mm.group(1)), int(_mm.group(2)), int(_mm.group(3)), _mm.group(4)
                     buf = buf[_mm.end():]
-                    if _fin == b"M" and (_b & 3) == 0:
-                        yield ("mouse", _x, _y)  # bouton gauche, appui
+                    if (_b & 3) == 0:
+                        # press (M) OU release (m) : iSH n'envoie souvent que le
+                        # release (ex. ESC[<0;11;33m) -> les deux valent clic.
+                        # Anti-doublon : meme (x,y) dans les 350 ms = un seul clic.
+                        _now = time.monotonic()
+                        _last = getattr(_read_keys, "_last_click", None)
+                        if _last and _last[0] == _x and _last[1] == _y and (_now - _last[2]) < 0.35:
+                            continue
+                        _read_keys._last_click = (_x, _y, _now)
+                        yield ("mouse", _x, _y)
                     continue
                 break  # sequence incomplete : on attend la suite
             if seq_pending:
