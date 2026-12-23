@@ -66,7 +66,15 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, o
     """
     r = _post_stream(model, message_sources, tools, timeout)
     try:
-        r.raise_for_status()
+        if r.status_code >= 400:
+            # le body OpenRouter contient la cause reelle (ex. "No tool output
+            # found for function call ...") : le remonter au lieu du seul code.
+            try:
+                detail = r.text[:2000]
+            except Exception:
+                detail = ""
+            r.close()
+            raise RuntimeError(f"HTTP {r.status_code} {URL} : {detail}")
         content_parts = []
         reasoning_parts = []
         tool_calls = {}  # index -> {"id","type","function":{"name","arguments"}}
@@ -160,7 +168,13 @@ def post_chat_streamed_body(model, message_sources, tools=None, timeout=90):
 
     r = SESSION.post(URL, headers=HEADERS, data=gen(), stream=True, timeout=timeout)
     try:
-        r.raise_for_status()
+        if r.status_code >= 400:
+            try:
+                detail = r.text[:2000]
+            except Exception:
+                detail = ""
+            r.close()
+            raise RuntimeError(f"HTTP {r.status_code} {URL} : {detail}")
         buf = bytearray()
         for chunk in r.iter_content(_CHUNK):  # lus par blocs, jamais charges d'un bloc
             if chunk:
