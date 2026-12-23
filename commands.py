@@ -216,7 +216,15 @@ def _cmd_session(ctx, args):
         return "New session created: %s (empty, messages are appended as you go)." % meta["name"]
     if action == "load":
         if not name:
-            return "Session name required to load (use the /load command to pick interactively)."
+            # Sans nom : en tool, on renvoie la liste (le modele redemandera
+            # avec le nom choisi) ; en tape /load ouvre la modale (agent.py).
+            items = ctx.store.list_sessions()
+            if not items:
+                return "No saved sessions to load."
+            out = ["Sessions available (call load again with a name):"]
+            for s in items:
+                out.append("  %s -- %d msg" % (s["name"], s["count"]))
+            return "\n".join(out)
         meta = ctx.load_session(name)
         return ("Session loaded: %s -- %d message(s), model: %s."
                 % (meta["name"], ctx.current_count(), ctx.model))

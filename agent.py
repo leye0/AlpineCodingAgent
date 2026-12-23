@@ -225,7 +225,8 @@ def run_slash(line):
     low = line.strip().lower()
     parts = line.strip()[1:].split()
     # rendus riches preserves pour les commandes historiques
-    if cmd.name == "session" and parts and parts[0].lower() == "load" and len(parts) < 3:
+    if (cmd.name == "session" and parts and parts[0].lower() == "load" and len(parts) < 3) or \
+       (cmd.name == "load" and len(parts) < 2):
         items = store.list_sessions()
         if not items:
             console.print("Aucune session sauvegardee. [bold]/session new[/bold] pour commencer.")
