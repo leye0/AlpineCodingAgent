@@ -1,22 +1,70 @@
+"""Boucle d'outils en streaming : l'historique reste sur disque, jamais en RAM.
+
+Chaque tour :
+  1. les messages sont relus du .jsonl ligne par ligne et envoyes au modele
+     morceau par morceau (api.iter_request_body),
+  2. la reponse SSE est affichee au fil des deltas puis APPENDUE au fichier
+     (une ligne, fsync immediat) avant l'appel d'outil suivant,
+  3. les resultats d'outils sont eux-memes appendus un par un.
+Aucun `messages=[...]` en memoire, a aucun moment.
+"""
 import json
-from api import post_chat
+
+from api import stream_chat
+from sessions import SessionStore
 from sh_tool import TOOLS, run_sh
 
-def run_turn(model, messages, max_steps=100):
-    for _ in range(max_steps):
-        msg = post_chat(model, messages, tools=TOOLS)["choices"][0]["message"]
+
+def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
+    """Execute un tour complet pour la session `session_name` (fichier .jsonl).
+
+    store    : SessionStore (defaut : lu paresseusement depuis cfg.SESSIONS_DIR)
+    on_delta : callback texte affiche en direct pendant la generation
+    Retourne le contenu texte final assistant ("" si termine par un tool_call).
+    """
+    if store is None:
+        import cfg
+
+        store = SessionStore(cfg.SESSIONS_DIR)
+    from cfg import SYSTEM_MSG
+
+    def history():
+        yield dict(SYSTEM_MSG)
+        first = True
+        for m in store.iter_messages(session_name):  # relu ligne par ligne depuis le disque
+            if first and m.get("role") == "system":
+                first = False
+                continue  # system deja envoye ci-dessus : pas de doublon
+            first = False
+            yield m
+
+    step = 0
+    while step < max_steps:
+        step += 1
+        msg = stream_chat(
+            model,
+            [history],
+            tools=TOOLS,
+            on_delta=on_delta,
+        )
+        msg.pop("_finish_reason", None)
+        store.append_message(session_name, msg)  # une ligne sur disque, avant tout outil
         calls = msg.get("tool_calls") or []
-        messages.append({
-            "role": "assistant",
-            "content": msg.get("content"),
-            "tool_calls": calls or None,
-        })
         if not calls:
             return msg.get("content") or ""
         for c in calls:
             fn = c.get("function", {})
             raw = fn.get("arguments") or "{}"
-            args = json.loads(raw) if isinstance(raw, str) else raw
-            res = run_sh(str(args.get("cmd", ""))) if fn.get("name") == "sh" else '{"error":"unknown tool"}'
-            messages.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": res})
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                args = {}
+            if fn.get("name") == "sh":
+                res = run_sh(str(args.get("cmd", "")))
+            else:
+                res = '{"error":"unknown tool"}'
+            store.append_message(
+                session_name,
+                {"role": "tool", "tool_call_id": c.get("id", ""), "content": res},
+            )
     return "Max tool steps reached."

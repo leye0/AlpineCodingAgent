@@ -1,16 +1,157 @@
+"""Envoi ET reception en streaming.
+
+- envoi    : corps genere morceau par morceau (generateur passe a requests en
+             `data=`), jamais de dict messages ni de json= qui materialiserait tout.
+- reception: stream=True + iteration ligne par ligne sur les evenements SSE.
+             Au mode non-stream, on lit la reponse par blocs (_CHUNK) en bornant
+             la memoire ; le message assistant est assemble au fil des deltas
+             puis libere (l'appelant l'ecrit sur disque ligne par ligne).
+"""
+import json
+
 import requests
+
 from cfg import HEADERS, URL
 
 SESSION = requests.Session()
+_CHUNK = 8192
 
-def post_chat(model, messages, tools=None, timeout=90):
-    body = {"model": model, "messages": messages}
+
+def iter_request_body(model, message_sources, tools=None):
+    """Yield le corps JSON morceau par morceau.
+
+    message_sources : iterable de sources, chacune etant soit un dict message,
+    soit un iterable de messages (consomme un par un), soit un callable
+    renvoyant un iterable de messages. Rien n'est materialise en entier.
+    """
+    yield b'{"model":' + json.dumps(model).encode("utf-8") + b',"messages":['
+    first = True
+    for src in message_sources:
+        if callable(src):
+            src = src()
+        if isinstance(src, dict):  # message unique (ex. system)
+            items = (src,)
+        else:  # iterable de messages, lu un par un depuis le disque
+            items = src
+        for msg in items:
+            if not first:
+                yield b","
+            first = False
+            yield json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    yield b"]"
     if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
-    r = SESSION.post(URL, headers=HEADERS, json=body, timeout=timeout)
-    r.raise_for_status()
-    data = r.json()
-    if "error" in data:
-        raise RuntimeError(str(data["error"]))
-    return data
+        yield b',"tools":' + json.dumps(tools, ensure_ascii=False).encode("utf-8")
+        yield b',"tool_choice":"auto"'
+    yield b',"stream":true}'
+
+
+def _post_stream(model, message_sources, tools=None, timeout=90):
+    r = SESSION.post(
+        URL,
+        headers=HEADERS,
+        data=iter_request_body(model, message_sources, tools),
+        stream=True,
+        timeout=timeout,
+    )
+    return r
+
+
+def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90):
+    """Chat en streaming SSE. on_delta(texte) est rappele au fil des deltas.
+
+    Renvoye le message assistant assemble : {"role":"assistant","content":str,"tool_calls":[...]|None}
+    La reponse est lue ligne par ligne (iter_lines), jamais chargee d'un bloc.
+    """
+    r = _post_stream(model, message_sources, tools, timeout)
+    try:
+        r.raise_for_status()
+        content_parts = []
+        tool_calls = {}  # index -> {"id","type","function":{"name","arguments"}}
+        finish_reason = None
+        for raw in r.iter_lines():
+            if not raw:
+                continue
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except ValueError:
+                continue
+            if "error" in ev:
+                raise RuntimeError(str(ev["error"]))
+            for choice in ev.get("choices") or []:
+                finish_reason = choice.get("finish_reason") or finish_reason
+                delta = choice.get("delta") or choice.get("message") or {}
+                text = delta.get("content")
+                if text:
+                    content_parts.append(text)
+                    if on_delta:
+                        on_delta(text)
+                for tc in delta.get("tool_calls") or []:
+                    slot = tool_calls.setdefault(
+                        tc.get("index", len(tool_calls)),
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    if tc.get("type"):
+                        slot["type"] = tc["type"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+        calls = [tool_calls[k] for k in sorted(tool_calls)]
+        return {
+            "role": "assistant",
+            "content": "".join(content_parts),
+            "tool_calls": calls or None,
+            "_finish_reason": finish_reason,
+        }
+    finally:
+        r.close()
+
+
+def post_chat_streamed_body(model, message_sources, tools=None, timeout=90):
+    """Compat : meme envoi streamé, mais reponse non-stream lue par blocs bornes.
+
+    Conserve pour les appels qui ne veulent pas du SSE. Retourne le dict
+    de reponse parse JSON (un seul message assistant : taille bornee par nature).
+    """
+    body = (b'{"model":' + json.dumps(model).encode("utf-8") + b',"messages":[')
+    # on reconstruit le meme generateur, sans "stream":true
+    def gen():
+        yield body
+        first = True
+        for src in message_sources:
+            if callable(src):
+                src = src()
+            items = (src,) if isinstance(src, dict) else src
+            for msg in items:
+                if not first:
+                    yield b","
+                first = False
+                yield json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        yield b"]"
+        if tools:
+            yield b',"tools":' + json.dumps(tools, ensure_ascii=False).encode("utf-8")
+            yield b',"tool_choice":"auto"'
+        yield b"}"
+
+    r = SESSION.post(URL, headers=HEADERS, data=gen(), stream=True, timeout=timeout)
+    try:
+        r.raise_for_status()
+        buf = bytearray()
+        for chunk in r.iter_content(_CHUNK):  # lus par blocs, jamais charges d'un bloc
+            if chunk:
+                buf.extend(chunk)
+        data = json.loads(bytes(buf))
+        if "error" in data:
+            raise RuntimeError(str(data["error"]))
+        return data
+    finally:
+        r.close()

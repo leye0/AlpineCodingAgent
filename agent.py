@@ -1,4 +1,8 @@
 import sys
+try:
+    import readline  # active ↑/↓ (historique) dans input() / Prompt.ask()
+except ImportError:  # pragma: no cover
+    readline = None
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -8,60 +12,105 @@ from loop import run_turn
 from sessions import SessionStore, validate_name
 
 console = Console()
+
+# --- Historique ↑/↓ du prompt de l'agent ---------------------------------
+HISTFILE = cfg.BASE_DIR / ".agent_history"
+
+def _readline_setup():
+    if readline is None:
+        return
+    try:
+        readline.set_history_length(1000)
+        # Flèches haut/bas = recherche préfixe (comportement shell habituel) :
+        #   taper "/load" puis ↑ → dernière commande commençant par /load
+        #   ↑ à vide             → commande précédente tout court
+        readline.parse_and_bind('"\\e[A": history-search-backward')
+        readline.parse_and_bind('"\\e[B": history-search-forward')
+        readline.parse_and_bind('"\\eOA": history-search-backward')
+        readline.parse_and_bind('"\\eOB": history-search-forward')
+        if HISTFILE.exists():
+            readline.read_history_file(str(HISTFILE))
+    except Exception:
+        pass
+
+def _history_add(line):
+    if readline is None or not line:
+        return
+    try:
+        readline.add_history(line)
+    except Exception:
+        pass
+
+def _history_save():
+    if readline is None:
+        return
+    try:
+        readline.write_history_file(str(HISTFILE))
+    except Exception:
+        pass
+
+_readline_setup()
+
 if not cfg.API_KEY:
     console.print("[bold red]Missing OPENROUTER_API_KEY[/bold red]")
     sys.exit(1)
 
 store = SessionStore(cfg.SESSIONS_DIR)
 
+# --- Session : AUCUN historique en memoire. Tout vit dans le .jsonl sur disque. ---
+# `session` ne contient que la meta (quelques Ko). Les messages ne sont jamais
+# materialises en liste : on les append sur disque (append+fsync, ligne par ligne)
+# et on les relit ligne par ligne pour les envoyer au modele.
 
-def fresh_messages():
-    return [cfg.SYSTEM_MSG.copy()]
+session = None  # meta seule : {"name","id","created_at","updated_at","model",...}
 
 
-def make_session(name, messages=None):
-    """Crée une session, la désigne comme courante et renvoie (session, messages)."""
-    session = store.create(
-        name=name,
-        model=cfg.MODEL,
-        messages=messages if messages is not None else fresh_messages(),
-    )
+def make_session(name):
+    """Cree une session .jsonl vide (meta seule), la designe courante, renvoie sa meta."""
+    global session
+    session = store.create(name=name, model=cfg.MODEL)
     store.set_current(session["name"])
-    return session, copy_messages(session["messages"])
+    return session
 
 
-def copy_messages(messages):
-    return [dict(m) for m in messages]
+def persist(meta_only=True):
+    """Flush de la meta (updated_at/model) : append d'UNE ligne _meta_update.
 
-
-def persist():
-    """Autosave de la session courante (échec non bloquant, juste affiché)."""
+    Il n'y a plus rien a reecrire en entier : chaque message a deja ete
+    appendu sur disque au fil du tour (voir loop.run_turn). Echec non bloquant.
+    """
     global session
     if session is None:
         return
-    session["messages"] = messages
-    session["model"] = cfg.MODEL
     try:
-        store.save(session)
+        upd = store.touch(session["name"], model=cfg.MODEL)
+        session["updated_at"] = upd["updated_at"]
+        session["model"] = cfg.MODEL
         store.set_current(session["name"])
     except Exception as e:  # ne jamais perdre le fil de la conversation
-        console.print(f"[yellow]Session non sauvegardée : {e}[/yellow]")
+        console.print(f"[yellow]Meta non sauvegardee : {e}[/yellow]")
 
 
 def load_session(name):
-    """Charge une session depuis le disque ; met à jour modèle et messages."""
-    global session, messages
-    data = store.load(name)
-    session = data
-    messages = copy_messages(data.get("messages") or [])
-    if messages and messages[0].get("role") == "system":
-        messages[0] = cfg.SYSTEM_MSG.copy()
-    else:
-        messages = [cfg.SYSTEM_MSG.copy(), *messages]
-    if data.get("model"):
-        cfg.MODEL = data["model"]
-    store.set_current(session["name"])
+    """Designe `name` comme session courante. Ne lit QUE la meta (streaming).
+
+    Les messages restent sur disque : ils seront relus ligne par ligne
+    par loop.run_turn a chaque tour. Aucune liste `messages` n'est construite.
+    """
+    global session
+    meta = store.load_meta(name)  # 1 passe ligne par ligne, messages non lus
+    session = meta
+    if meta.get("model"):
+        cfg.MODEL = meta["model"]
+    store.set_current(meta["name"])
     return session
+
+
+def current_count():
+    """Nombre de messages de la session courante (passe ligne par ligne, O(1) memoire)."""
+    if session is None:
+        return 0
+    return store.count_messages(session["name"])
 
 
 HELP_TEXT = """[bold]Commandes disponibles :[/bold]
@@ -73,67 +122,152 @@ HELP_TEXT = """[bold]Commandes disponibles :[/bold]
   /session delete <nom>       Supprime une session sauvegardée
   /new [nom]                  Raccourci : nouvelle session
   /sessions                   Raccourci : /session list
-  /load <nom>                 Raccourci : /session load <nom>
+  /load [nom]                 Charge une session (↑/↓ si pas de nom)
+  /session load [nom]         Charge une session (↑/↓ si pas de nom)
+  ↑ / ↓                       Historique des commandes saisies
   /model <id>                 Change de modèle
   clear                       Réinitialise la conversation (nouvelle session)
   exit | quit                 Quitter (la session est sauvegardée)
   /help                       Aide"""
 
 
+def _read_raw_key():
+    """Lit UNE touche en mode brut (termios). Retourne "up"/"down"/"enter"/"quit"/..."""
+    try:
+        import termios, tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            ch = sys.stdin.read(1)
+            if ch == "\x1b":
+                # séquence flèche : ESC [ A/B  ou  ESC O A/B (parfois lue en 3 coups)
+                seq = ""
+                for _ in range(2):
+                    c = sys.stdin.read(1)
+                    seq += c
+                    if c and c.isalpha():
+                        break
+                if seq.endswith("A"):
+                    return "up"
+                if seq.endswith("B"):
+                    return "down"
+                return "esc"
+            if ch in ("\r", "\n"):
+                return "enter"
+            if ch in ("\x03", "\x04"):
+                return "quit"
+            return ch
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except Exception:
+        # Pas de tty brut possible : fallback ligne (readline)
+        try:
+            line = input()
+        except (KeyboardInterrupt, EOFError):
+            return "quit"
+        low = line.strip()
+        if low == "":
+            return "enter"
+        if low.lower() in ("q", "quit", "exit"):
+            return "quit"
+        return low
+
+
+def pick_session_interactive(items):
+    """Sélecteur /load sans argument : ↑/↓ (ou j/k) naviguent, Entrée charge, q annule.
+
+    Lit les touches en mode brut pour que readline n'avale pas ↑/↓.
+    Retourne le nom choisi, ou None si annulé / annulé.
+    """
+    if not items:
+        return None
+    idx = 0
+    while True:
+        console.print("[bold cyan]Choisir une session — ↑/↓ ou j/k, Entrée=charger, q=annuler :[/bold cyan]")
+        for i, it in enumerate(items):
+            mark = "[green]▶[/green]" if i == idx else " "
+            cur = " [green]◀ courante[/green]" if (session and it["name"] == session["name"]) else ""
+            console.print(f" {mark} [bold]{it['name']}[/bold]{cur} — {it['count']} msg"
+                          + (f" — {it['model']}" if it.get("model") else "")
+                          + (f" — {it['updated_at']}" if it.get("updated_at") else ""))
+        console.print(f"[dim]Session [{idx + 1}/{len(items)}] — appuyez sur ↑/↓ puis Entrée[/dim]")
+        key = _read_raw_key()
+        if key == "enter":
+            return items[idx]["name"]
+        if key in ("quit", "esc", "q", "exit"):
+            console.print("\nAnnulé.")
+            return None
+        if key == "up" or key == "k":
+            idx = (idx - 1) % len(items)
+        elif key == "down" or key == "j":
+            idx = (idx + 1) % len(items)
+        elif isinstance(key, str) and key.isdigit():
+            n = int(key)
+            if 1 <= n <= len(items):
+                return items[n - 1]["name"]
+        # toute autre touche : on réaffiche
+
 def cmd_session(args):
-    """Gère `/session ...`. args = mots après `/session`."""
-    global session, messages
+    """Gere `/session ...`. args = mots apres `/session`."""
+    global session
     sub = args[0].lower() if args else ""
     rest = args[1] if len(args) > 1 else ""
 
     if sub in ("", "current", "show"):
         if session is None:
-            console.print("Aucune session en cours. Crée-en une : [bold]/session new[/bold]")
+            console.print("Aucune session en cours. Cree-en une : [bold]/session new[/bold]")
             return
         console.print(
             f"Session : [bold]{session['name']}[/bold] | "
-            f"{len(messages)} message(s) | modèle : {cfg.MODEL} | "
-            f"créée : {session.get('created_at', '?')} | "
-            f"mise à jour : {session.get('updated_at', '?')}"
+            f"{current_count()} message(s) | modele : {cfg.MODEL} | "
+            f"creee : {session.get('created_at', '?')} | "
+            f"mise a jour : {session.get('updated_at', '?')}"
         )
     elif sub == "list":
         items = store.list_sessions()
         if not items:
-            console.print("Aucune session sauvegardée. [bold]/session new[/bold] pour commencer.")
+            console.print("Aucune session sauvegardee. [bold]/session new[/bold] pour commencer.")
             return
         current = session["name"] if session else None
-        lines = ["[bold]Sessions sauvegardées :[/bold]"]
+        lines = ["[bold]Sessions sauvegardees :[/bold]"]
         for s in items:
-            marker = " [green]◀ courante[/green]" if s["name"] == current else ""
+            marker = " [green]\u25c0 courante[/green]" if s["name"] == current else ""
             lines.append(
-                f"  [bold]{s['name']}[/bold]{marker} — {s['count']} msg"
-                + (f" — {s['model']}" if s["model"] else "")
-                + (f" — {s['updated_at']}" if s["updated_at"] else "")
+                f"  [bold]{s['name']}[/bold]{marker} \u2014 {s['count']} msg"
+                + (f" \u2014 {s['model']}" if s["model"] else "")
+                + (f" \u2014 {s['updated_at']}" if s["updated_at"] else "")
             )
         console.print("\n".join(lines))
     elif sub == "new":
         try:
-            session, messages = make_session(rest or None)
+            meta = make_session(rest or None)
         except (ValueError, FileExistsError) as e:
             console.print(f"[red]{e}[/red]")
             return
-        console.print(f"Nouvelle session : [bold]{session['name']}[/bold] (sauvegardée)")
+        console.print(f"Nouvelle session : [bold]{meta['name']}[/bold] (creee, messages appends au fil de l'eau)")
     elif sub == "load":
         if not rest:
-            console.print("Usage : [bold]/session load <nom>[/bold]  (voir /session list)")
-            return
+            # Sans nom : via fleches haut/bas on choisit la session a charger
+            items = store.list_sessions()
+            if not items:
+                console.print("Aucune session sauvegardee. [bold]/session new[/bold] pour commencer.")
+                return
+            rest = pick_session_interactive(items)
+            if not rest:
+                return
         try:
-            loaded = load_session(rest)
+            meta = load_session(rest)
         except (FileNotFoundError, ValueError) as e:
             console.print(f"[red]{e}[/red]")
             return
         console.print(
-            f"Session chargée : [bold]{loaded['name']}[/bold] — "
-            f"{len(messages)} message(s), modèle : {cfg.MODEL}"
+            f"Session chargee : [bold]{meta['name']}[/bold] \u2014 "
+            f"{current_count()} message(s) (lus en streaming), modele : {cfg.MODEL}"
         )
     elif sub == "save":
         if session is None:
-            console.print("Aucune session en cours à sauvegarder.")
+            console.print("Aucune session en cours a sauvegarder.")
             return
         if rest:
             try:
@@ -141,12 +275,21 @@ def cmd_session(args):
             except ValueError as e:
                 console.print(f"[red]{e}[/red]")
                 return
-            if target != session["name"] and store.exists(target):
-                console.print(f"[red]La session '{target}' existe déjà.[/red]")
-                return
-            session["name"] = target
-        persist()
-        console.print(f"Session sauvegardée : [bold]{session['name']}[/bold]")
+            if target != session["name"]:
+                if store.exists(target):
+                    console.print(f"[red]La session '{target}' existe deja.[/red]")
+                    return
+                try:
+                    store.copy(session["name"], target)
+                except (FileNotFoundError, ValueError, FileExistsError) as e:
+                    console.print(f"[red]{e}[/red]")
+                    return
+                session = store.load_meta(target)
+                cfg.MODEL = session.get("model") or cfg.MODEL
+                store.set_current(target)
+        else:
+            persist()
+        console.print(f"Session sauvegardee : [bold]{session['name']}[/bold]")
     elif sub == "delete":
         if not rest:
             console.print("Usage : [bold]/session delete <nom>[/bold]")
@@ -156,26 +299,30 @@ def cmd_session(args):
         except (FileNotFoundError, ValueError) as e:
             console.print(f"[red]{e}[/red]")
             return
-        console.print(f"Session supprimée : [bold]{validate_name(rest)}[/bold]")
+        deleted = validate_name(rest)
+        console.print(f"Session supprimee : [bold]{deleted}[/bold]")
+        if session is not None and session["name"] == deleted:
+            make_session(None)  # jamais de session courante a None : le prochain tour repart sur une neuve
+            console.print(f"Nouvelle session courante : [bold]{session['name']}[/bold]")
     elif sub == "help":
         console.print(HELP_TEXT)
     else:
         console.print(f"Sous-commande inconnue : {sub}. Tape [bold]/help[/bold].")
 
 
-# --- Démarrage : reprendre la dernière session, sinon en créer une ---
+# --- Demarrage : reprendre la derniere session, sinon en creer une ---
+# load_session ne lit que la meta ; les messages restent sur disque.
 session = None
-messages = fresh_messages()
 _last = store.get_current()
 if _last:
     try:
         load_session(_last)
-        console.print(f"Session reprise : [bold]{session['name']}[/bold] ({len(messages)} message(s))")
+        console.print(f"Session reprise : [bold]{session['name']}[/bold] ({current_count()} message(s))")
     except (FileNotFoundError, ValueError) as e:
-        console.print(f"[yellow]Dernière session illisible ({e}), nouvelle session.[/yellow]")
-        session, messages = make_session(None)
+        console.print(f"[yellow]Derniere session illisible ({e}), nouvelle session.[/yellow]")
+        make_session(None)
 else:
-    session, messages = make_session(None)
+    make_session(None)
 
 console.print(
     Panel.fit(
@@ -187,18 +334,20 @@ console.print(
 while True:
     try:
         q = Prompt.ask("\n[bold green]You[/bold green]").strip()
+        _history_add(q)
         if not q:
             continue
         low = q.lower()
         if low in ("exit", "quit"):
             persist()
+            _history_save()
             break
         if low in ("help", "/help"):
             console.print(HELP_TEXT)
             continue
         if low == "clear":
-            session, messages = make_session(None)
-            console.print(f"Conversation réinitialisée — nouvelle session : [bold]{session['name']}[/bold]")
+            make_session(None)
+            console.print(f"Conversation reinitialisee \u2014 nouvelle session : [bold]{session['name']}[/bold]")
             continue
         parts = q.split()
         if parts and parts[0].lower() == "/new":
@@ -218,15 +367,34 @@ while True:
             console.print(f"Model: {cfg.MODEL}")
             persist()
             continue
-        messages.append({"role": "user", "content": q})
-        with console.status("Thinking...", spinner="dots"):
-            reply = run_turn(cfg.MODEL, messages)
-        console.print(Panel(Markdown(reply or "(empty)"), title="Agent", border_style="blue"))
+        if session is None:
+            make_session(None)
+        # 1) le message user part DIRECTEMENT sur disque (une ligne appendee).
+        store.append_message(session["name"], {"role": "user", "content": q})
+        # 2) tour en streaming : l'historique est relu du disque ligne par ligne,
+        #    la reponse SSE est affichee au fil des deltas (aucun Panel a la fin).
+        console.print("[bold blue]Agent[/bold blue]")
+        try:
+            run_turn(
+                cfg.MODEL,
+                session["name"],
+                store=store,
+                on_delta=lambda t: sys.stdout.write(t),
+            )
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write("\n")
+            store.truncate_last_if_user(session["name"])
+            raise
+        # 3) seule la meta est flushsee (une ligne _meta_update ajoutee au .jsonl).
         persist()
     except (KeyboardInterrupt, EOFError):
-        persist()
+        try:
+            persist()
+        except Exception:
+            pass
+        _history_save()
         break
     except Exception as e:
-        if messages and messages[-1]["role"] == "user":
-            messages.pop()
         console.print(f"[bold red]Error:[/bold red] {e}")
