@@ -216,9 +216,12 @@ class EscCanceller:
             # Avec setraw, OPOST tombe : chaque frame du Live decale d'une colonne
             # et le coin haut du Panel Agent finit hors ecran (╭ perdu).
             cbreak = termios.tcgetattr(fd)
-            cbreak[termios.LFLAG] = cbreak[termios.LFLAG] & ~(termios.ECHO | termios.ICANON)
-            cbreak[termios.CC][termios.VMIN] = 1
-            cbreak[termios.CC][termios.VTIME] = 0
+            # indices numeriques (1=iflag,3=lflag,6=cc) : musl/Alpine n'expose pas
+            # les constantes LFLAG/CC/VMIN/VTIME -> AttributeError, thread mort,
+            # ESC jamais lu (le ^[ affiche venait de l'echo du terminal).
+            cbreak[3] = cbreak[3] & ~(termios.ECHO | termios.ICANON)
+            cbreak[6][termios.VMIN] = 1
+            cbreak[6][termios.VTIME] = 0
             termios.tcsetattr(fd, termios.TCSANOW, cbreak)
             while not self._stop.is_set():
                 r, _, _ = select.select([fd], [], [], 0.1)
