@@ -27,7 +27,7 @@ try:
     import readline  # active ↑/↓ (historique) dans input()
 except ImportError:  # pragma: no cover
     readline = None
-from rich.console import Console
+from rich.console import Console, RenderGroup
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -275,7 +275,6 @@ def _live_panel(state):
     if state["done"]:
         return Panel(Markdown("".join(state["content"]) or "(empty)"), title="Agent", border_style="blue")
     lines = Text()
-    lines.append("⠋ ", style="bold")
     lines.append("Thinking...", style="bold")
     if state.get("warn"):
         lines.append("\n")
@@ -289,7 +288,10 @@ def _live_panel(state):
     if state["tools"]:
         lines.append("\n")
         lines.append(" ".join(f"[{n}]" for n in state["tools"]), style="cyan")
-    return Panel(lines, title="Agent", border_style="blue")
+    # icone animee a gauche du Thinking... : vrai Spinner Rich (frames dots),
+    # redessine par le Live a chaque refresh -> l'animation tourne pendant le tour.
+    spin = Spinner("dots", text=lines, style="bold")
+    return Panel(spin, title="Agent", border_style="blue")
 
 
 def show_last_messages(n=2):
