@@ -329,19 +329,14 @@ class SelectionModal:
             sys.stdout.write("\x1b[?1000h\x1b[?1006h"); sys.stdout.flush()
         except Exception:
             pass
-        # Origine ecran du panneau, MESUREE : on demande la position du curseur
-        # (ESC[6n) une fois ; la reponse ESC[row;colR est consommee par le
-        # parseur de touches lui-meme comme ("dsr", row, col) -- aucun octet
-        # parasite possible. C'est l'origine que _handle_mouse soustrait des
-        # coords absolues (ex. y=41 vu au probe iSH). Sans reponse : origine 1.
-        if not getattr(self, "_origin_y", None):
-            self._origin_y = 1
-            try:
-                sys.stdout.write("\x1b[6n"); sys.stdout.flush()
-            except Exception:
-                pass
+        # Plein ecran (screen=True ci-dessous) : le panneau occupe TOUT l'ecran,
+        # son origine est donc toujours la ligne 1. Plus besoin de DSR ni
+        # d'estimation : les coords souris absolues du probe (y=41) deviennent
+        # des lignes du panneau directement. C'est le correctif definitif au
+        # probleme "le probe marche, la modale non" (origine devinee fausse).
+        self._origin_y = 1
         try:
-            with Live(console=console, refresh_per_second=12, transient=False,
+            with Live(console=console, refresh_per_second=12, transient=False, screen=True,
                       get_renderable=lambda: self.render()) as live:
                 self._clamp()
                 for key in _read_keys(fd, stop):
