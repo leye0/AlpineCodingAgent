@@ -18,11 +18,13 @@ from media import MEDIA_TOOLS, describe_audio, generate_image, speak
 TOOLS = SH_TOOLS + MEDIA_TOOLS
 
 
-def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
+def run_turn(model, session_name, store=None, max_steps=100, on_delta=None, on_reasoning=None, on_tool=None):
     """Execute un tour complet pour la session `session_name` (fichier .jsonl).
 
     store    : SessionStore (defaut : lu paresseusement depuis cfg.SESSIONS_DIR)
     on_delta : callback texte affiche en direct pendant la generation
+    on_reasoning : callback reasoning/thinking recu (jamais stocke dans l'historique)
+    on_tool : callback(nom_outil) notifie avant l'execution d'un outil
     Retourne le contenu texte final assistant ("" si termine par un tool_call).
     """
     if store is None:
@@ -49,6 +51,7 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
             [history],
             tools=TOOLS,
             on_delta=on_delta,
+            on_reasoning=on_reasoning,
         )
         msg.pop("_finish_reason", None)
         store.append_message(session_name, msg)  # une ligne sur disque, avant tout outil
@@ -63,6 +66,8 @@ def run_turn(model, session_name, store=None, max_steps=100, on_delta=None):
             except ValueError:
                 args = {}
             name = fn.get("name")
+            if on_tool:
+                on_tool(name or "outil")
             if name == "sh":
                 res = run_sh(str(args.get("cmd", "")))
             elif name == "generate_image":

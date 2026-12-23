@@ -56,7 +56,7 @@ def _post_stream(model, message_sources, tools=None, timeout=90):
     return r
 
 
-def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90):
+def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90, on_reasoning=None):
     """Chat en streaming SSE. on_delta(texte) est rappele au fil des deltas.
 
     Renvoye le message assistant assemble : {"role":"assistant","content":str,"tool_calls":[...]|None}
@@ -86,6 +86,10 @@ def stream_chat(model, message_sources, tools=None, on_delta=None, timeout=90):
             for choice in ev.get("choices") or []:
                 finish_reason = choice.get("finish_reason") or finish_reason
                 delta = choice.get("delta") or choice.get("message") or {}
+                reasoning = delta.get("reasoning") or delta.get("reasoning_content") or delta.get("thinking")
+                if reasoning:
+                    if on_reasoning:
+                        on_reasoning(str(reasoning))
                 text = delta.get("content")
                 if text:
                     content_parts.append(text)

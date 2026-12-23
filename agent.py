@@ -4,8 +4,11 @@ try:
 except ImportError:  # pragma: no cover
     readline = None
 from rich.console import Console
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.spinner import Spinner
+from rich.text import Text
 import cfg
 from loop import run_turn
 from media import capabilities_report
@@ -111,6 +114,31 @@ def current_count():
     if session is None:
         return 0
     return store.count_messages(session["name"])
+
+
+def _live_panel(state):
+    """La boite Agent en Live : spinner + reasoning + texte recu, rafraichis en direct.
+
+    state = dict mutable partage avec les callbacks de run_turn :
+      {"reasoning": [morceaux], "content": [morceaux], "tools": [noms], "done": bool}
+    Meme Panel qu'en reponse finale, mais redessine a chaque delta (Live.update).
+    Compatible Rich sans Group : les lignes pendant le thinking sont un Text compose.
+    """
+    if state["done"]:
+        return Panel(Markdown("".join(state["content"]) or "(empty)"), title="Agent", border_style="blue")
+    lines = Text()
+    lines.append("⠋ ", style="bold")
+    lines.append("Thinking...", style="bold")
+    if state["reasoning"]:
+        lines.append("\n")
+        lines.append("".join(state["reasoning"]), style="dim italic")
+    if state["content"]:
+        lines.append("\n")
+        lines.append("".join(state["content"]))
+    if state["tools"]:
+        lines.append("\n")
+        lines.append(" ".join(f"[{n}]" for n in state["tools"]), style="cyan")
+    return Panel(lines, title="Agent", border_style="blue")
 
 
 def show_last_messages(n=2):
@@ -415,19 +443,39 @@ while True:
             make_session(None)
         # 1) le message user part DIRECTEMENT sur disque (une ligne appendee).
         store.append_message(session["name"], {"role": "user", "content": q})
-        # 2) tour en streaming (reseau + disque), affichage restaure :
-        #    spinner "Thinking..." pendant le tour, reponse finale en Panel.
+        # 2) tour en streaming (reseau + disque) : la MEME boite Agent, en Live,
+        #    se rafraichit pendant le thinking (spinner + reasoning + deltas en direct).
+        #    Le thinking n'est pas bloque : il s'affiche dans la boite au fil des deltas,
+        #    et la reponse finale reste dans la meme boite (plus de Panel separe a la fin).
+        state = {"reasoning": [], "content": [], "tools": [], "done": False}
+
+        def _on_delta(txt):
+            state["content"].append(txt)
+            live.update(_live_panel(state), refresh=True)
+
+        def _on_reasoning(txt):
+            state["reasoning"].append(txt)
+            live.update(_live_panel(state), refresh=True)
+
+        def _on_tool(nom):
+            state["tools"].append(nom)
+            live.update(_live_panel(state), refresh=True)
+
         try:
-            with console.status("Thinking...", spinner="dots"):
+            with Live(_live_panel(state), console=console, refresh_per_second=8, transient=False) as live:
                 reply = run_turn(
                     cfg.MODEL,
                     session["name"],
                     store=store,
+                    on_delta=_on_delta,
+                    on_reasoning=_on_reasoning,
+                    on_tool=_on_tool,
                 )
+                state["done"] = True
+                live.update(_live_panel(state), refresh=True)
         except Exception:
             store.truncate_last_if_user(session["name"])
             raise
-        console.print(Panel(Markdown(reply or "(empty)"), title="Agent", border_style="blue"))
         # 3) seule la meta est flushsee (une ligne _meta_update ajoutee au .jsonl).
         persist()
     except (KeyboardInterrupt, EOFError):
