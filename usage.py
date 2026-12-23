@@ -229,18 +229,27 @@ def fmt_k(n):
 
 
 def format_usage_line(row, tot, model_id=None, context_used=None):
-    """Ligne courte apres chaque reponse : T: 2222 (0.001$) Total T: 22222 (0.01$)
+    """Short line after each reply, arrows instead of "T":
 
-    Le detail (cached, prompt/completion, fenetre, par modele/type) est dans
-    /usage. Ici on ne garde que le socle, pour rester lisible sur mobile.
+        ↓228213 ↑180 (0.000537$) | Total ↓… ↑… (…$)
+
+    - The FIRST number is the reply alone (completion/output tokens of THIS
+      call), never a cumulative total.
+    - ↑ (up)   = output  (completion_tokens)
+    - ↓ (down) = input   (prompt_tokens)
+    - Cost in parentheses is for THIS call.
+    - After "|" : cumulative totals (input/output/cost) over the journal.
+    Cached tokens and the context window live in /usage only.
     """
     if not row:
         return ""
-    return "T: %d (%.4g$) Total T: %d (%.4g$)" % (
-        int(row.get("total_tokens") or 0),
-        _f(row.get("cost")),
-        int((tot or {}).get("tokens") or 0),
-        _f((tot or {}).get("cost")),
+    tin = int(row.get("prompt_tokens") or 0)
+    tout = int(row.get("completion_tokens") or 0)
+    tot = tot or {}
+    return "\u2193%d \u2191%d (%.4g$) | Total \u2193%d \u2191%d (%.4g$)" % (
+        tin, tout, _f(row.get("cost")),
+        int(tot.get("prompt") or 0), int(tot.get("completion") or 0),
+        _f(tot.get("cost")),
     )
 
 

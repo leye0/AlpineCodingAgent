@@ -610,18 +610,17 @@ def cmd_usage():
         console.print(table)
         return
     table.add_row("Calls", f"{d['calls']}")
-    table.add_row("Tokens processed (Total T)", f"{d['tokens']}")
-    table.add_row("  of which prompt", f"{d['prompt']}")
-    table.add_row("  of which completion", f"{d['completion']}")
+    table.add_row("Tokens processed (\u2193in + \u2191out)", f"{d['tokens']}")
+    table.add_row("  \u2193 input (prompt)", f"{d['prompt']}")
+    table.add_row("  \u2191 output (completion)", f"{d['completion']}")
     table.add_row("  of which cached", f"{d['cached']}")
     table.add_row("Total cost", f"{d['cost']:.4f}$")
     if d["estimated"]:
         table.add_row("Estimated calls", f"{d['estimated']}")
     last = d.get("last") or {}
     if last:
-        table.add_row("Last call", f"T: {int(last.get('total_tokens') or 0)} ({float(last.get('cost') or 0):.4g}$)")
-        table.add_row("  prompt / completion / cached",
-                      f"{int(last.get('prompt_tokens') or 0)} / {int(last.get('completion_tokens') or 0)} / {int(last.get('cached_tokens') or 0)}")
+        table.add_row("Last reply (\u2191 output)", f"\u2193{int(last.get('prompt_tokens') or 0)} \u2191{int(last.get('completion_tokens') or 0)} ({float(last.get('cost') or 0):.4g}$)")
+        table.add_row("  cached (last call)", f"{int(last.get('cached_tokens') or 0)}")
         win = usage_mod.context_window(last.get("model") or cfg.MODEL)
         used = int(last.get("prompt_tokens") or 0) + int(last.get("completion_tokens") or 0)
         if win:
@@ -637,12 +636,12 @@ def cmd_usage():
                    border_style="cyan", title_style="bold cyan", style="none")
         t2.add_column("Key", style="none")
         t2.add_column("Calls", justify="right", style="none")
-        t2.add_column("Tokens", justify="right", style="none")
+        t2.add_column("\u2193in / \u2191out", justify="right", style="none")
         t2.add_column("Cached", justify="right", style="none")
         t2.add_column("Cost", justify="right", style="none")
         for key in sorted(bucket, key=lambda k: bucket[k]["tokens"], reverse=True):
             b = bucket[key]
-            t2.add_row(str(key), str(b["calls"]), f"{b['tokens']}",
+            t2.add_row(str(key), str(b["calls"]), f"{b['prompt']}/{b['completion']}",
                        f"{b['cached']}", f"{b['cost']:.4f}$")
         console.print(t2)
 
