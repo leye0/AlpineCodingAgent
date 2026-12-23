@@ -294,6 +294,47 @@ class SessionStore:
                     continue
                 yield json.loads(line)
 
+    def last_messages(self, name, n=2):
+        """Les n derniers messages reels, lus depuis la FIN du fichier par blocs.
+
+        Ne charge jamais tout le fichier : on remonte de _CHUNK en _CHUNK depuis
+        la fin jusqu'a avoir n lignes de messages (_meta ignorees). Renvoie une
+        liste de <= n messages (ordre chronologique). O(taille des derniers msgs).
+        """
+        if n <= 0:
+            return []
+        path = self._ensure_jsonl(name)
+        chunks = []
+        found = 0
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            while pos > 0 and found < n:
+                step = min(pos, _CHUNK)
+                pos -= step
+                fh.seek(pos)
+                data = fh.read(step)
+                chunks.append(data)
+                blob = b"\n".join(reversed(chunks))
+                found = sum(1 for ln in blob.split(b"\n")
+                            if ln.strip() and not ln.lstrip().startswith(b'{"_meta'))
+        if not chunks:
+            return []
+        blob = b"\n".join(reversed(chunks))
+        lines = [ln for ln in blob.split(b"\n") if ln.strip()]
+        msgs = []
+        for ln in reversed(lines):  # depuis la fin, les plus recents d'abord
+            if ln.lstrip().startswith(b'{"_meta'):
+                continue
+            try:
+                msgs.append(json.loads(ln))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if len(msgs) >= n:
+                break
+        msgs.reverse()
+        return msgs
+
     def list_sessions(self):
         """Resumes (sans charger les messages), tries par derniere modification decroissante."""
         paths = sorted(self.dir.glob(f"*{EXT}"))
