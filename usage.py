@@ -158,12 +158,17 @@ def record(model, kind, usage=None, prompt_text="", completion_text="", cost_hin
 
 
 def totals(upto_ts=None):
-    """Totaux (tokens, cout) relus ligne par ligne. upto_ts: borne incluse optionnelle."""
+    """Totaux (tokens, cout, cached) relus ligne par ligne.
+    upto_ts: borne incluse optionnelle."""
     tot_tokens = 0
     tot_cost = 0.0
+    tot_cached = 0
+    tot_prompt = 0
+    tot_completion = 0
     calls = 0
     if not USAGE_FILE.is_file():
-        return {"calls": 0, "tokens": 0, "cost": 0.0}
+        return {"calls": 0, "tokens": 0, "cost": 0.0, "cached": 0,
+                "prompt": 0, "completion": 0}
     try:
         with open(USAGE_FILE, encoding="utf-8") as fh:
             for line in fh:
@@ -178,10 +183,15 @@ def totals(upto_ts=None):
                     continue
                 tot_tokens += int(row.get("total_tokens") or 0)
                 tot_cost += _f(row.get("cost"))
+                tot_cached += int(row.get("cached_tokens") or 0)
+                tot_prompt += int(row.get("prompt_tokens") or 0)
+                tot_completion += int(row.get("completion_tokens") or 0)
                 calls += 1
     except OSError:
         pass
-    return {"calls": calls, "tokens": tot_tokens, "cost": tot_cost}
+    return {"calls": calls, "tokens": tot_tokens, "cost": tot_cost,
+            "cached": tot_cached, "prompt": tot_prompt,
+            "completion": tot_completion}
 
 
 def last_row():
@@ -219,22 +229,78 @@ def fmt_k(n):
 
 
 def format_usage_line(row, tot, model_id=None, context_used=None):
-    """La ligne affichee apres chaque reponse.
+    """Ligne courte apres chaque reponse : T: 2222 (0.001$) Total T: 22222 (0.01$)
 
-    Token:200 Cost:0.004$ / Total token: 104837 Total Cost:1.34$    Context Window:233k/475K
-    (context_used = tokens du dernier appel prompt+completion si connu)
+    Le detail (cached, prompt/completion, fenetre, par modele/type) est dans
+    /usage. Ici on ne garde que le socle, pour rester lisible sur mobile.
     """
     if not row:
         return ""
-    window = context_window(model_id or row.get("model") or "")
-    used = context_used if context_used is not None else (
-        int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0))
-    line = "Token:%d Cost:%.4g$ / Total token: %d Total Cost:%.4g$" % (
+    return "T: %d (%.4g$) Total T: %d (%.4g$)" % (
         int(row.get("total_tokens") or 0),
         _f(row.get("cost")),
         int((tot or {}).get("tokens") or 0),
         _f((tot or {}).get("cost")),
     )
-    if window:
-        line += "    Context Window:%s/%s" % (fmt_k(used), fmt_k(window))
-    return line
+
+
+def iter_rows():
+    """Emet les lignes du journal une par une (streaming, jamais tout en RAM)."""
+    if not USAGE_FILE.is_file():
+        return
+    try:
+        with open(USAGE_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+    except OSError:
+        return
+
+
+def detail():
+    """Agregats pour /usage : totaux + par modele + par type + dernier appel.
+
+    Une seule passe ligne par ligne sur iter_rows() ; seuls les agregats
+    (quelques lignes) restent en memoire.
+    """
+    agg = {
+        "calls": 0, "tokens": 0, "prompt": 0, "completion": 0,
+        "cached": 0, "cost": 0.0, "estimated": 0,
+        "by_model": {}, "by_kind": {},
+        "last": None, "first_ts": None, "last_ts": None,
+    }
+    def bump(bucket, key, row):
+        b = bucket.setdefault(key, {"calls": 0, "tokens": 0, "prompt": 0,
+                                     "completion": 0, "cached": 0, "cost": 0.0})
+        b["calls"] += 1
+        b["tokens"] += int(row.get("total_tokens") or 0)
+        b["prompt"] += int(row.get("prompt_tokens") or 0)
+        b["completion"] += int(row.get("completion_tokens") or 0)
+        b["cached"] += int(row.get("cached_tokens") or 0)
+        b["cost"] += _f(row.get("cost"))
+    for row in iter_rows():
+        agg["calls"] += 1
+        agg["tokens"] += int(row.get("total_tokens") or 0)
+        agg["prompt"] += int(row.get("prompt_tokens") or 0)
+        agg["completion"] += int(row.get("completion_tokens") or 0)
+        agg["cached"] += int(row.get("cached_tokens") or 0)
+        agg["cost"] += _f(row.get("cost"))
+        if row.get("estimated"):
+            agg["estimated"] += 1
+        bump(agg["by_model"], row.get("model") or "?", row)
+        bump(agg["by_kind"], row.get("kind") or "?", row)
+        agg["last"] = row
+        if agg["first_ts"] is None:
+            agg["first_ts"] = row.get("ts")
+        agg["last_ts"] = row.get("ts")
+    return agg
+
+
+def format_cached(n):
+    """1234567 -> '1.2M' (usage /usage uniquement)."""
+    return fmt_k(n)

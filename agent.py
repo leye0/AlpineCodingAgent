@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 from rich.console import Console, RenderGroup
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.table import Table
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
@@ -402,6 +403,7 @@ HELP_TEXT = """[bold]Commandes disponibles :[/bold]
   ↑ / ↓                       Historique des commandes saisies
   /model <id>                 Change de modèle
   /capabilities               Modeles auto pour image / voix / ecoute
+  /usage                      Tokens/couts detailles (cached inclus)
   clear                       Réinitialise la conversation (nouvelle session)
   exit | quit                 Quitter (la session est sauvegardée)
   /help                       Aide"""
@@ -587,6 +589,62 @@ def cmd_session(args):
         console.print(f"Sous-commande inconnue : {sub}. Tape [bold]/help[/bold].")
 
 
+def cmd_usage():
+    """Tableau detaille des tokens / couts (journal relu ligne par ligne).
+
+    Affiche : totaux, cached, prompt vs completion, par modele, par type,
+    dernier appel et fenetre de contexte. Le journal n'est jamais charge
+    en entier (usage.iter_rows() en streaming).
+    """
+    d = usage_mod.detail()
+    table = Table(title="Usage OpenRouter (journal)", show_lines=True, header_style="bold cyan")
+    table.add_column("Metrique")
+    table.add_column("Valeur", justify="right")
+    if not d["calls"]:
+        table.add_row("Appels", "0")
+        table.add_row("Note", "aucun appel journalise pour le moment")
+        console.print(table)
+        return
+    table.add_row("Appels", f"{d['calls']}")
+    table.add_row("Tokens traites (Total T)", f"{d['tokens']}")
+    table.add_row("  dont prompt", f"{d['prompt']}")
+    table.add_row("  dont completion", f"{d['completion']}")
+    table.add_row("  dont cached (cache)", f"{d['cached']}")
+    table.add_row("Cout total", f"{d['cost']:.4f}$")
+    if d["estimated"]:
+        table.add_row("Appels estimes", f"{d['estimated']}")
+    last = d.get("last") or {}
+    if last:
+        table.add_row("Dernier appel", f"T: {int(last.get('total_tokens') or 0)} ({float(last.get('cost') or 0):.4g}$)")
+        table.add_row("  prompt / completion / cached",
+                      f"{int(last.get('prompt_tokens') or 0)} / {int(last.get('completion_tokens') or 0)} / {int(last.get('cached_tokens') or 0)}")
+        win = usage_mod.context_window(last.get("model") or cfg.MODEL)
+        used = int(last.get("prompt_tokens") or 0) + int(last.get("completion_tokens") or 0)
+        if win:
+            table.add_row("Context Window", f"{usage_mod.fmt_k(used)}/{usage_mod.fmt_k(win)}")
+        table.add_row("  modele", str(last.get("model") or ""))
+        table.add_row("  a (UTC)", str(last.get("ts") or ""))
+    console.print(table)
+
+    def _breakdown(title, bucket):
+        if not bucket:
+            return
+        t2 = Table(title=title, header_style="bold cyan")
+        t2.add_column("Clef")
+        t2.add_column("Appels", justify="right")
+        t2.add_column("Tokens", justify="right")
+        t2.add_column("Cached", justify="right")
+        t2.add_column("Cout", justify="right")
+        for key in sorted(bucket, key=lambda k: bucket[k]["tokens"], reverse=True):
+            b = bucket[key]
+            t2.add_row(str(key), str(b["calls"]), f"{b['tokens']}",
+                       f"{b['cached']}", f"{b['cost']:.4f}$")
+        console.print(t2)
+
+    _breakdown("Par modele", d["by_model"])
+    _breakdown("Par type", d["by_kind"])
+
+
 # --- Demarrage : reprendre la derniere session, sinon en creer une ---
 # load_session ne lit que la meta ; les messages restent sur disque.
 session = None
@@ -653,6 +711,9 @@ while True:
             continue
         if low == "/capabilities":
             console.print(capabilities_report())
+            continue
+        if low == "/usage":
+            cmd_usage()
             continue
         if low.startswith("/model "):
             cfg.MODEL = q.split(" ", 1)[1].strip()
