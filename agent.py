@@ -1,12 +1,11 @@
 import sys
 try:
-    import readline  # active ↑/↓ (historique) dans input() / Prompt.ask()
+    import readline  # active ↑/↓ (historique) dans input()
 except ImportError:  # pragma: no cover
     readline = None
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.prompt import Prompt
 import cfg
 from loop import run_turn
 from media import capabilities_report
@@ -335,7 +334,14 @@ console.print(
 
 while True:
     try:
-        q = Prompt.ask("\n[bold green]You[/bold green]").strip()
+        # Label Rich SANS saisie : si le prompt contient ANSI/\n, readline les
+        # compte comme visibles et le wrap repart sur la 1ere ligne (curseur casse).
+        # -> on affiche le label, puis input() nu (readline gere alors juste la ligne).
+        console.print("\n[bold green]You[/bold green]", end=" ")
+        try:
+            q = input().strip()
+        except EOFError:
+            raise
         _history_add(q)
         if not q:
             continue
